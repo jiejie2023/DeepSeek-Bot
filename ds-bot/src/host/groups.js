@@ -35,6 +35,7 @@ import { createRoomReports } from './room-reports.js'
 import { failureLine } from './turns.js'
 import { parseBook } from './ledger.js'
 import { addressedMembers, roomNote, roomRequest, roomResult } from './room-message.js'
+import { classicTitle } from './classic-titles.js'
 
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
@@ -857,7 +858,7 @@ export function install(rt) {
       await rt.ensureCapabilities(known)
       return { id: known, brief: undefined }
     }
-    const id = await rt.createSession(`${member.name} · ${room.name}`, { dir: rt.workDirOf({ botId: member.id, roomId: room.id }), bot: member })
+    const id = await rt.createSession(classicTitle(member, room), { dir: rt.workDirOf({ botId: member.id, roomId: room.id }), bot: member })
     // While the Session was made the member may have left or been deleted, the group been
     // deleted, or another turn made the member's Session first: the new one is not kept.
     // Undefined means the member is gone from the group.

@@ -8,6 +8,7 @@ import { cleanAvatarImage } from './avatar.js'
 import { ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
 import { currentColor, isColor, normalize, unquote } from './text.js'
 import { nameProblem } from '../shared/mentions.js'
+import { classicTitle, syncClassicTitles } from './classic-titles.js'
 
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
 export const API_ACTOR = Symbol('external API')
@@ -362,7 +363,7 @@ export function install(rt) {
       if (found) throw new Error(`${path} is in or around the folder of ${found.name}, a private Bot, so ${cleanName} cannot work there`)
     }
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
-    const id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+    const id = await createSession(classicTitle({ name: cleanName }), { dir, bot: { model: modelRef }, agentPreset: presetId })
     try {
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
@@ -635,8 +636,9 @@ export function install(rt) {
       if (problem !== undefined) throw new Error(problem)
       bot.name = next
       const agent = await rt.resolveAgent(rt.chatOf(id))
-      await ctx.sessionTitle.rename(agent.session, next)
+      await ctx.sessionTitle.rename(agent.session, classicTitle(bot))
       await followMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))
+      await syncClassicTitles(rt)
     }
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
@@ -1343,6 +1345,7 @@ export function install(rt) {
 
   async function bootstrap() {
     await rt.load()
+    await syncClassicTitles(rt)
     void rt.syncModels()
     if (state.mainBotIds.some(id => rt.botOf(id))) return
     // Brand-new installs with no persisted team record the current version silently
@@ -1368,4 +1371,14 @@ export function install(rt) {
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, clearSentKickoff, userWrote, userAnswered,
   })
+
+  ctx.effect(() => {
+    let disposed = false
+    // Defer until all runtime modules are installed; Classic mode may never open
+    // the Bot panel and therefore never call bootstrap on its own.
+    void Promise.resolve().then(() => rt.load())
+      .then(() => { if (!disposed) return syncClassicTitles(rt) })
+      .catch(error => rt.warn('ds-bot: Classic title startup sync failed: %s', error))
+    return () => { disposed = true }
+  }, 'ds-bot: Classic chat titles')
 }
