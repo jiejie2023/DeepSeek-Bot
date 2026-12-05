@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -68,6 +68,9 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
   // Every selection asked for, including the ones a lost Session refused.
   const attempts = []
   const archived = []
+  // Like the real DSH workspace registry: an already archived Session resolves
+  // without writing or stopping again, so repeat archives never double-record.
+  const alreadyArchived = new Set()
   const warnings = []
   let sessions = 0
   ctx.logger.warn = (...args) => warnings.push(format(...args))
@@ -88,6 +91,8 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
       },
       archiveSession: async (sessionId, options) => {
         if (archiveError !== undefined) throw archiveError
+        if (alreadyArchived.has(sessionId)) return
+        alreadyArchived.add(sessionId)
         archived.push([sessionId, options])
       },
     },
@@ -593,6 +598,856 @@ test('an archive failure on delete is warned instead of passing silently', async
   assert.equal((await call('delete-bot', { id: writer.id })).ok, true)
   await settle()
   assert.equal(warnings.filter(text => text.includes('not archived')).length, 1)
+})
+
+// A group whose own Session moved folders twice: the current Session (r3) and both
+// earlier parts (r1, the room's canonical id, and r2). A member also moved once,
+// its earlier segment (gw1) under segments and its current group Session (gw2).
+const TEAM_WITH_ROOM_PARTS = {
+  version: 1,
+  mainBotIds: ['m1'],
+  revision: 2,
+  bots: {
+    m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+    w1: { id: 'w1', sessionId: 'w1', name: 'Writer', role: '', instructions: '', createdAt: 2 },
+  },
+  rooms: {
+    r1: {
+      id: 'r1',
+      name: 'Ops',
+      named: true,
+      members: ['m1', 'w1'],
+      admin: 'w1',
+      mode: 'admin',
+      sessionId: 'r3',
+      parts: [{ sessionId: 'r1', endedAt: 10 }, { sessionId: 'r2', endedAt: 20 }],
+      sessions: { m1: 'gm1', w1: 'gw2' },
+      segments: { w1: [{ sessionId: 'gw1', endedAt: 5 }] },
+    },
+  },
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+}
+
+test('deleting a group by its current Session id removes the room record, its inbox, and its ledger under the canonical id', async (t) => {
+  const { call, stop, home } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  rt.roomInbox.set('r1', [{ text: 'queued post' }])
+  mkdirSync(join(home, 'group-lines', 'r1'), { recursive: true })
+  writeFileSync(join(home, 'group-lines', 'r1', 'lines.jsonl'), '')
+  mkdirSync(join(home, 'group-logs'), { recursive: true })
+  writeFileSync(join(home, 'group-logs', 'r1.jsonl'), '')
+  // The caller passes the Session the group currently relays in (r3), not the room id:
+  // roomOf resolves both, but the records live under the canonical r1, so a delete
+  // keyed by the raw argument would leave the room, its inbox, and its ledger behind.
+  assert.equal((await call('delete-room', { id: 'r3' })).ok, true)
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(saved.rooms.r1, undefined)
+  assert.equal(saved.rooms.r3, undefined)
+  assert.equal(rt.state.rooms.r1, undefined)
+  assert.equal(rt.roomOf('r1'), undefined)
+  assert.equal(rt.roomOf('r3'), undefined)
+  assert.equal(rt.roomInbox.has('r1'), false)
+  await until(() => !existsSync(join(home, 'group-lines', 'r1')) && !existsSync(join(home, 'group-logs', 'r1.jsonl')))
+})
+
+test('deleting a group stops the activity of its current Session, every earlier part, and the members\' earlier segments, and releases them', async (t) => {
+  const { call, stop, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  const released = []
+  const releaseSession = rt.releaseSession
+  rt.releaseSession = (sessionId, options) => {
+    released.push([sessionId, options])
+    return releaseSession(sessionId, options)
+  }
+  archived.length = 0
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  // `stopActivity` lets DSH's session-stop hook drop the Sessions' armed scheduled
+  // tasks; skipping the past parts would orphan the tasks a failed part move left on
+  // them, exactly like a skipped archive. deleteRoom archives the current Session
+  // (r3), the relay parts (r1, r2), the members' current group Sessions (gm1, gw2)
+  // and the member's earlier segment (gw1) itself, BEFORE the room record leaves the
+  // state, so an archive failure can never orphan them behind a finished deletion.
+  assert.deepEqual(archived, [
+    ['r3', { stopActivity: true }],
+    ['r1', { stopActivity: true }],
+    ['r2', { stopActivity: true }],
+    ['gm1', { stopActivity: true }],
+    ['gw2', { stopActivity: true }],
+    ['gw1', { stopActivity: true }],
+  ])
+  assert.deepEqual(released, [
+    ['r3', { reason: 'room-deleted' }],
+    ['r1', { reason: 'room-deleted' }],
+    ['r2', { reason: 'room-deleted' }],
+    ['gw1', { reason: 'room-deleted' }],
+  ])
+})
+
+test('a group deletion whose archive fails keeps the room record so a retry archives and deletes cleanly', async (t) => {
+  const { call, stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  // Archiving the member's earlier segment (gw1) — where a failed part move can leave
+  // armed scheduled tasks — fails once with a transient I/O error. The deletion must
+  // NOT remove the room: otherwise the retry reports the group unknown while gw1's
+  // armed tasks keep firing into it forever.
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  const arm = (broken) => {
+    ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+      if (broken && sessionId === 'gw1') throw new Error('EIO: archive write failed')
+      return realArchive(sessionId, options)
+    }
+  }
+  arm(true)
+  await assert.rejects(rt.deleteRoom('r1'), /EIO: archive write failed/)
+  assert.notEqual(rt.state.rooms.r1, undefined)
+  assert.notEqual(rt.roomOf('r1'), undefined)
+  // Nothing was archived before the failure point was reached? Some Sessions were —
+  // and that is fine: archiving is idempotent, so the retry re-archives them as no-ops
+  // and reaches gw1 again.
+  arm(false)
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(saved.rooms.r1, undefined)
+  // Every Session — current, both parts, both members' Sessions and the member's
+  // earlier segment — was archived with stopActivity across the two attempts, with
+  // the retry covering the previously failing segment.
+  const archivedIds = new Map(archived.map(([sessionId, options]) => [sessionId, options]))
+  assert.deepEqual([...archivedIds.keys()].sort(), ['gm1', 'gw1', 'gw2', 'r1', 'r2', 'r3'])
+  for (const options of archivedIds.values()) assert.deepEqual(options, { stopActivity: true })
+  assert.equal(archived.filter(([sessionId]) => sessionId === 'gw1').length, 1)
+})
+
+test('a group deletion treats a Session already gone from DSH as archived and still deletes cleanly', async (t) => {
+  const { call, stop, ctx } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  // The room's first part is gone from DSH persistence entirely (a partial manual
+  // cleanup): archiving it raises WorkspaceUnknownSessionError. That is the state the
+  // archive was meant to reach, so it must not block the deletion.
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    if (sessionId === 'r1') {
+      throw Object.assign(new Error(`cannot archive session 'r1': live sessions and session persistence hold no such session`), { name: 'WorkspaceUnknownSessionError', sessionId: 'r1' })
+    }
+    return realArchive(sessionId, options)
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  assert.equal(rt.state.rooms.r1, undefined)
+})
+
+test('a concurrent save during group deletion does not un-archive the room\'s current Session, and the deletion re-archives it after the record is gone', async (t) => {
+  // Regression for the restoreCurrent race: deleteRoom archives the room's Sessions
+  // BEFORE the room record leaves the state. A save() that lands in the middle
+  // re-indexes the still-present room, and its restoreCurrent() used to take the just
+  // archived current Session back OUT of the archive — the deletion then finished
+  // with a live, un-archived Session behind. While the room is being deleted,
+  // restoreCurrent() must skip its Sessions, and the post-delete pass archives them
+  // again once the record can never resurrect them.
+  const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  const archivedSessionIds = []
+  const unarchived = []
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  ctx.workspaceRegistry.archivedSessionIds = archivedSessionIds
+  ctx.workspaceRegistry.unarchiveSession = async (sessionId) => { unarchived.push(sessionId) }
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    await realArchive(sessionId, options)
+    if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId)
+    if (sessionId === 'r3') {
+      // A save unrelated to the deletion lands exactly while the room's current
+      // Session is being archived: restoreCurrent() must not resurrect it.
+      void rt.save().catch(() => {})
+    }
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  await settle()
+  // restoreCurrent() never took the deleting room's current Session back out — and
+  // the post-delete re-archive pass covered whatever a race could have undone.
+  assert.equal(unarchived.includes('r3'), false, `unarchived: ${JSON.stringify(unarchived)}`)
+  assert.ok(archived.filter(([sessionId]) => sessionId === 'r3').length >= 1)
+})
+
+test('a group deletion archives the part a concurrent switch publishes mid-deletion before the room record leaves', async (t) => {
+  // Regression for the part-switch race: deleteRoom collects the room's Sessions
+  // once, then awaits every archive. A part switch that publishes onto the room
+  // record while an archive awaits adds `r4` as a new part and moves the room onto
+  // `r5` — Sessions the single snapshot never covers, so the deletion used to commit
+  // with them never archived. The archive loop must run to a fixed point: collect
+  // again after every pass until nothing new appears, THEN delete the room record.
+  const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  let switched = false
+  let r5ArchivedBeforeRoomGone = false
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    if (sessionId === 'r5' && rt.state.rooms.r1 !== undefined) r5ArchivedBeforeRoomGone = true
+    if (sessionId === 'r3' && !switched) {
+      switched = true
+      // What parts.js's publishMove() does when a room part switch commits: the old
+      // current Session becomes a past part and the fresh Session takes over.
+      const room = rt.state.rooms.r1
+      room.parts = [...(room.parts ?? []), { sessionId: 'r3', endedAt: Date.now() }]
+      room.sessionId = 'r5'
+    }
+    return realArchive(sessionId, options)
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  const archivedIds = new Set(archived.map(([sessionId]) => sessionId))
+  // Every Session — the original set AND the ones the concurrent switch published —
+  // was archived.
+  for (const sessionId of ['r1', 'r2', 'r3', 'r5', 'gm1', 'gw2', 'gw1']) {
+    assert.ok(archivedIds.has(sessionId), `${sessionId} missing from ${JSON.stringify(archived)}`)
+  }
+  // The discriminating bit: the switch-published Sessions were archived BEFORE the
+  // room record left the state, so an archive failure of either one would still have
+  // rejected the deletion — archiving them only after deletion (what the single
+  // snapshot pass plus the post-delete sweep would do) commits the deletion first
+  // and can never refuse it.
+  assert.equal(r5ArchivedBeforeRoomGone, true)
+})
+
+test('a group deletion that fails while archiving leaves the live group memory untouched, and the retry archives it only after the room is durably gone', async (t) => {
+  // Regression for the early memory archive: the deletion used to move the group's
+  // memory into the archive BEFORE archiving its Sessions. An archive I/O failure
+  // then rejected the deletion with the room record still in the state — while its
+  // live memory already sat in the archive, gone for the room's retry. The memory
+  // must move only after the room record is durably deleted.
+  const { call, stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  const memoryDir = join(home, 'memory', 'groups', 'r1')
+  mkdirSync(memoryDir, { recursive: true })
+  writeFileSync(join(memoryDir, 'MEMORY.md'), '# Ops memory\n')
+  // Ordering probe, independent of the memory write queue's timing: when exactly is
+  // the memory archive STARTED relative to the room record leaving the state?
+  const realGroupMemory = rt.archiveGroupMemory
+  const memoryArchiveStartedWithRoomAlive = []
+  rt.archiveGroupMemory = (roomArg) => {
+    memoryArchiveStartedWithRoomAlive.push(rt.state.rooms.r1 !== undefined)
+    return realGroupMemory(roomArg)
+  }
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  const arm = (broken) => {
+    ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+      if (broken && sessionId === 'gw1') throw new Error('EIO: archive write failed')
+      return realArchive(sessionId, options)
+    }
+  }
+  arm(true)
+  await assert.rejects(rt.deleteRoom('r1'), /EIO: archive write failed/)
+  assert.notEqual(rt.roomOf('r1'), undefined)
+  // The room is still whole AND its memory never even began to move: a retry sees
+  // both intact. Before the fix the archive STARTED while the room record was alive
+  // (its queued rename then landed behind the failure, stranding the retried room
+  // without live memory).
+  assert.deepEqual(memoryArchiveStartedWithRoomAlive, [], 'the memory archive must not start for a failed deletion')
+  // Give any stray queued memory write the chance to land: nothing may move.
+  await settle()
+  assert.ok(existsSync(join(memoryDir, 'MEMORY.md')), 'the live group memory must survive the failed deletion')
+  const archiveEntries = () => (existsSync(join(home, 'memory', 'archive'))
+    ? readdirSync(join(home, 'memory', 'archive')) : [])
+  assert.equal(archiveEntries().some(entry => entry.startsWith('group-r1')), false)
+  arm(false)
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  // The memory archive started only once, and only after the room record was gone.
+  assert.deepEqual(memoryArchiveStartedWithRoomAlive, [false])
+  // With the deletion durable, the memory archive finally runs.
+  await until(() => archiveEntries().some(entry => entry.startsWith('group-r1')))
+  assert.equal(existsSync(memoryDir), false)
+})
+
+test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived, and EIO during saveForDelete preserves live group memory', async (t) => {
+  // 1. P1-3: A restoreCurrent() batch already queued BEFORE deleteRoom() started (with an
+  //    earlier session awaiting a slow serial registry) must skip r3 on re-check AND
+  //    waitForRestore() drains any already-dispatched unarchiveSession before final re-archive.
+  {
+    const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const archivedSet = new Set(['m1', 'r3'])
+    ctx.workspaceRegistry.archivedSessionIds = [...archivedSet]
+    const syncArchived = () => { ctx.workspaceRegistry.archivedSessionIds = [...archivedSet] }
+    let releaseFirstUnarchive
+    const firstUnarchiveStarted = new Promise((resolve) => {
+      const realArchive = ctx.workspaceRegistry.archiveSession
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        await realArchive(sid, opts)
+        archivedSet.add(sid)
+        syncArchived()
+      }
+      ctx.workspaceRegistry.unarchiveSession = async (sid) => {
+        if (sid === 'm1') {
+          resolve()
+          await new Promise(r => { releaseFirstUnarchive = r })
+        }
+        archivedSet.delete(sid)
+        syncArchived()
+      }
+    })
+    // Trigger restoreCurrent() BEFORE deleteRoom() enters rt.deletingRooms.
+    await rt.save()
+    await firstUnarchiveStarted
+    const deleting = call('delete-room', { id: 'r1' })
+    releaseFirstUnarchive()
+    assert.equal((await deleting).ok, true)
+    await rt.waitForRestore()
+    assert.equal(archivedSet.has('r3'), true, 'r3 must stay archived even when restoreCurrent() started before deleteRoom()')
+    assert.ok(archived.some(([sid]) => sid === 'r3'))
+  }
+
+  // 2. R2 P1-5 & R3 P1-3: When state.json write fails with real EIO during deleteRoom,
+  //    the room stays intact in memory AND on disk, a subsequent ordinary save keeps
+  //    the room on disk (does not silently drop it without archiving memory), live group
+  //    memory stays intact, and retrying deleteRoom after EIO clears succeeds cleanly.
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before EIO\n')
+    const realWriteFile = fsp.writeFile
+    let failOnce = true
+    fsp.writeFile = async (file, ...rest) => {
+      if (failOnce && String(file).startsWith(join(home, 'state.json'))) {
+        failOnce = false
+        throw Object.assign(new Error('EIO: disk write error'), { code: 'EIO' })
+      }
+      return realWriteFile(file, ...rest)
+    }
+    syncBuiltinESMExports()
+    try {
+      await assert.rejects(rt.deleteRoom('r1'), /EIO: disk write error/)
+    } finally {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    }
+    await settle()
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory after state.json EIO')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact on EIO')
+    const archiveEntriesBefore = existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []
+    assert.equal(archiveEntriesBefore.some(entry => entry.startsWith('group-r1')), false)
+    // Next ordinary save must keep the room on disk rather than silently dropping it.
+    await rt.save()
+    const onDiskAfterOrdinarySave = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDiskAfterOrdinarySave.rooms?.r1, undefined, 'ordinary save after EIO must preserve r1 on disk')
+    // Retrying deleteRoom now succeeds, removes r1 from disk & memory, and archives memory.
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    const onDiskAfterRetry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDiskAfterRetry.rooms?.r1, undefined)
+    await until(() => (existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []).some(entry => entry.startsWith('group-r1')))
+    assert.equal(existsSync(memoryDir), false)
+  }
+
+  // 3. R3 P1-4: Losing the team write lock to another live host DURING deleteRoom's
+  //    archiveSession must make deleteRoom REJECT (never silently skip save and report
+  //    success while the room stays on disk), leaving memory and live group memory intact.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before lock loss\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let stoleLock = false
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      const result = await realArchive(sid, opts)
+      if (!stoleLock) {
+        stoleLock = true
+        // Simulate another live host taking over state.lock during archiveSession.
+        writeFileSync(join(home, 'state.lock'), JSON.stringify({
+          pid: process.pid,
+          host: hostname(),
+          id: 'other-host-took-lock',
+          since: Date.now(),
+        }))
+      }
+      return result
+    }
+    await assert.rejects(rt.deleteRoom('r1'), /lost the state lock|cannot save|cannot write/i)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when lock is lost')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when lock is lost')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact when lock is lost')
+  }
+
+  // 4. R4 P1-3: A concurrent part-switch transaction queued ahead of deleteRoom's save
+  //    publishes a brand-new part `r5` AFTER deleteRoom's archive scan finished and
+  //    BEFORE `stageDelete` runs. When archiving `r5` fails with EIO, `deleteRoom` MUST
+  //    abort before committing disk deletion so `r1` stays intact in memory & on disk
+  //    and retrying after EIO clears archives `r5` and succeeds cleanly.
+  {
+    const { stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before switch race\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failR5 = true
+    let releaseQueuedSwitch
+    const queuedSwitchStarted = new Promise((resolve) => {
+      const realWriteFile = fsp.writeFile
+      let pauseFirstSave = true
+      fsp.writeFile = async (file, ...rest) => {
+        if (pauseFirstSave && String(file).startsWith(join(home, 'state.json'))) {
+          pauseFirstSave = false
+          resolve()
+          await new Promise(r => { releaseQueuedSwitch = r })
+        }
+        return realWriteFile(file, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsp.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      })
+    })
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'r5' && failR5) throw Object.assign(new Error('EIO: r5 archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
+    // Start a prior transactional save (simulating parts.js moveOn) that commits `r5`
+    // right before deleteRoom's own transactional save runs on `writing`.
+    const priorSwitch = rt.save({
+      required: true,
+      stage: () => {
+        const room = rt.state.rooms.r1
+        const prevSessionId = room.sessionId
+        const prevParts = [...(room.parts ?? [])]
+        room.parts = [...prevParts, { sessionId: prevSessionId, endedAt: Date.now() }]
+        room.sessionId = 'r5'
+        return () => {
+          room.sessionId = prevSessionId
+          room.parts = prevParts
+        }
+      },
+      commit: () => {
+        const room = rt.state.rooms.r1
+        room.parts = [...(room.parts ?? []), { sessionId: room.sessionId, endedAt: Date.now() }]
+        room.sessionId = 'r5'
+      },
+    })
+    await queuedSwitchStarted
+    // Start deleteRoom while `priorSwitch` is in flight: deleteRoom finishes its initial
+    // archive scan (which does NOT see `r5` yet), then queues behind `priorSwitch`.
+    const delPromise = rt.deleteRoom('r1')
+    await settle()
+    releaseQueuedSwitch()
+    await priorSwitch
+    await assert.rejects(delPromise, /EIO: r5 archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when newly published r5 fails to archive')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when newly published r5 fails to archive')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+    // Retry succeeds once EIO clears and archives `r5`.
+    failR5 = false
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.ok(archived.some(([sid]) => sid === 'r5'))
+  }
+
+  // 5. R4 P1-4: Pausing state.json write during deleteRoom, deleting state.lock, and
+  //    letting the SAME process reclaim state.lock (incrementing lockLeaseSerial while
+  //    lockEpoch stays unchanged) must still reject deleteRoom with ELOCKLOST and leave
+  //    the room intact on disk and in memory.
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before same-pid reclaim\n')
+    const realWriteFile = fsp.writeFile
+    let releaseDeleteWrite
+    const deleteWritePaused = new Promise((resolve) => {
+      let pauseOnce = true
+      fsp.writeFile = async (file, ...rest) => {
+        if (pauseOnce && String(file).startsWith(join(home, 'state.json'))) {
+          pauseOnce = false
+          resolve()
+          await new Promise(r => { releaseDeleteWrite = r })
+        }
+        return realWriteFile(file, ...rest)
+      }
+      syncBuiltinESMExports()
+    })
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    const delPromise = rt.deleteRoom('r1')
+    await deleteWritePaused
+    // Remove state.lock and let the same process reclaim it via refresh().
+    rmSync(join(home, 'state.lock'), { force: true })
+    await rt.refresh()
+    releaseDeleteWrite()
+    await assert.rejects(delPromise, err => err?.code === 'ELOCKLOST')
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must stay in memory after lease continuity break')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must stay on disk after lease continuity break')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+  }
+
+  // 6. R5 P1-2: A new member Session published onto `room.sessions` AFTER `stage` and
+  //    DURING `state.json` temp-file write must be caught by `beforeCommit` BEFORE
+  //    synchronous `renameSync` commits deletion. When archiving that late Session fails
+  //    with EIO, `deleteRoom` rejects with `r1` intact in memory & on disk and retry works.
+  {
+    const { stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before late member session\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failLate = true
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'gm-late' && failLate) throw Object.assign(new Error('EIO: gm-late archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
+    const realWriteFile = fsp.writeFile
+    let injectedLate = false
+    fsp.writeFile = async (file, ...rest) => {
+      const out = await realWriteFile(file, ...rest)
+      if (!injectedLate && String(file).startsWith(join(home, 'state.json'))) {
+        injectedLate = true
+        // Simulate a late member Session published during state.json writeFile.
+        rt.state.rooms.r1.sessions.lateMember = 'gm-late'
+      }
+      return out
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    await assert.rejects(rt.deleteRoom('r1'), /EIO: gm-late archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when late member Session fails to archive')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when late member Session fails to archive')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+    failLate = false
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.ok(archived.some(([sid]) => sid === 'gm-late'))
+  }
+
+  // 7. R5 P1-3: Lease-fenced `deleteRoom` commits via synchronous `renameSync` right
+  //    after `ensureLock()`, never queuing an async `fsp.rename` onto libuv's threadpool
+  //    where a same-process lock delete + reclaim could interleave before rename(2).
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const origRename = fsp.rename
+    let asyncRenameCalled = false
+    fsp.rename = async (...args) => {
+      asyncRenameCalled = true
+      return origRename(...args)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fsp.rename = origRename
+      syncBuiltinESMExports()
+    })
+    await rt.deleteRoom('r1')
+    assert.equal(asyncRenameCalled, false, 'lease-fenced deleteRoom must commit via synchronous renameSync without async threadpool gap')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.rooms?.r1, undefined)
+  }
+
+  // 8. R6 P1-2: A room folder part-switch (`parts.js` `followFolder` -> `moveOn`) whose
+  //    `stage()` ALREADY snapshotted the new part BEFORE `deleteRoom` started must still
+  //    re-check `isGoneOrStale()` synchronously in `beforeCommit()` right before `renameSync`.
+  //    When `deleteRoom` starts during `writeFile` and both archive and later saves fail with
+  //    EIO, disk `state.json` must NEVER advance to the fresh part while memory stays on `r3`.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const folderA = join(home, 'folder-a')
+    const folderB = join(home, 'folder-b')
+    mkdirSync(folderA, { recursive: true })
+    mkdirSync(folderB, { recursive: true })
+    rt.state.rooms.r1.workDir = folderB
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const origResolve = ctx.sessionController.resolveAgent
+    ctx.sessionController.resolveAgent = async (sid) => {
+      const res = await origResolve(sid)
+      if (sid === 'r3' && res?.agent) {
+        res.agent.id = sid
+        res.agent.status = 'idle'
+        res.agent.whenIdle = async () => {}
+        res.agent.runMaintenance = async fn => fn(new AbortController().signal)
+        res.agent.session = { ...res.agent.session, id: sid, header: { ...res.agent.session?.header, cwd: folderA }, snapshotEvents: () => [], deriveMessages: () => [] }
+      }
+      return res
+    }
+    const origWsGet = ctx.workspaceRegistry.get
+    ctx.workspaceRegistry.get = (wsId) => (wsId === 'ws-a' ? { id: 'ws-a', path: folderA } : origWsGet(wsId))
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failArchive = false
+    let releaseArchiveFail
+    const archiveHit = new Promise((resolve) => {
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        if (failArchive && sid === 'gw1') {
+          resolve()
+          await new Promise(r => { releaseArchiveFail = r })
+          throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+        }
+        return realArchive(sid, opts)
+      }
+    })
+    const realWriteFile = fsp.writeFile
+    let releaseSwitchWrite
+    let resolveSwitchWriteDone
+    const switchWriteDone = new Promise((resolve) => { resolveSwitchWriteDone = resolve })
+    let failNextWrites = false
+    const switchWritePaused = new Promise((resolve) => {
+      let pausedSwitch = false
+      fsp.writeFile = async (file, data, ...rest) => {
+        if (String(file).startsWith(join(home, 'state.json'))) {
+          if (failNextWrites) throw Object.assign(new Error('EIO: rollback write failed'), { code: 'EIO' })
+          if (!pausedSwitch && JSON.parse(String(data)).rooms?.r1?.sessionId !== 'r3') {
+            pausedSwitch = true
+            resolve()
+            await new Promise(r => { releaseSwitchWrite = r })
+            try {
+              return await realWriteFile(file, data, ...rest)
+            } finally {
+              resolveSwitchWriteDone()
+            }
+          }
+        }
+        return realWriteFile(file, data, ...rest)
+      }
+      syncBuiltinESMExports()
+    })
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    await rt.followFolder({ roomId: 'r1' })
+    await switchWritePaused
+    // Delete starts WHILE the folder switch's `state.json` temp write is paused,
+    // and both archive and any subsequent rollback write will hit EIO.
+    failArchive = true
+    const deleting = rt.deleteRoom('r1')
+    await archiveHit
+    failNextWrites = true
+    releaseSwitchWrite()
+    // Wait for the paused temp write to finish on disk (can take >1 tick on Windows)
+    // and for store.js's synchronous `beforeCommit()` guard to reject while `deleteRoom`
+    // is still active before allowing archive failure to unwind `deletingRooms`.
+    await switchWriteDone
+    await settle()
+    releaseArchiveFail()
+    await assert.rejects(deleting, /EIO: gw1 archive failed/)
+    await settle()
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(rt.state.rooms.r1?.sessionId, 'r3', 'memory must stay on r3')
+    assert.equal(onDisk.rooms?.r1?.sessionId, 'r3', 'disk state.json must NOT advance to fresh part while deleteRoom is active')
+  }
+
+  // 9. R7 P1 & P2: `renameSync()` and in-memory `commit()` execute synchronously in the
+  //    SAME turn with ZERO microtask gap, so starting `deleteRoom` in the very next
+  //    microtask after `renameSync` sees BOTH disk AND memory already committed to `s1`
+  //    (never splitting disk=`s1` vs memory=`r3`), AND starting `deleteRoom` immediately
+  //    unscopes `group_relay` while archiving is paused.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const folderA = join(home, 'folder-a2')
+    const folderB = join(home, 'folder-b2')
+    mkdirSync(folderA, { recursive: true })
+    mkdirSync(folderB, { recursive: true })
+    rt.state.rooms.r1.workDir = folderB
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const origResolve = ctx.sessionController.resolveAgent
+    const registeredOnR3 = new Map()
+    ctx.sessionController.resolveAgent = async (sid) => {
+      const res = await origResolve(sid)
+      if (sid === 'r3' && res?.agent) {
+        res.agent.id = sid
+        res.agent.status = 'idle'
+        res.agent.whenIdle = async () => {}
+        res.agent.runMaintenance = async fn => fn(new AbortController().signal)
+        res.agent.session = { ...res.agent.session, id: sid, header: { ...res.agent.session?.header, cwd: folderA }, snapshotEvents: () => [], deriveMessages: () => [] }
+        res.agent.ctx = {
+          effect() { return () => {} },
+          tools: {
+            register(def) {
+              registeredOnR3.set(def.name, def)
+              return () => { registeredOnR3.delete(def.name) }
+            },
+            restrict() { return () => {} },
+          },
+        }
+      }
+      return res
+    }
+    const r3Agent = await rt.resolveAgent('r3')
+    ctx.emit('agent/created', { agent: r3Agent })
+    await settle()
+    assert.equal(registeredOnR3.has('group_relay'), true, 'group_relay must register on current room part r3')
+
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let releasePauseArchive
+    let pauseArchive = false
+    let diskAtDeleteEntry
+    let memAtDeleteEntry
+    const archivePaused = new Promise((resolve) => {
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        if (pauseArchive && sid === 'gw1') {
+          resolve()
+          await new Promise(r => { releasePauseArchive = r })
+          throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+        }
+        return realArchive(sid, opts)
+      }
+    })
+    // Hook `fs.renameSync` so `deleteRoom('r1')` is queued in the VERY FIRST microtask
+    // AFTER `state.json` has been atomically replaced with the new part `s1`. Sample
+    // disk and memory right at that microtask entry (before `deleteRoom` yields) to
+    // lock down the synchronous `onReplaced` commit invariant directly.
+    const realRenameSync = fs.renameSync
+    let deletingPromise
+    let hookedRename = false
+    fs.renameSync = (from, to) => {
+      const out = realRenameSync(from, to)
+      if (!hookedRename && String(to) === join(home, 'state.json')) {
+        const afterDisk = JSON.parse(readFileSync(to, 'utf8')).rooms?.r1?.sessionId
+        if (afterDisk !== undefined && afterDisk !== 'r3') {
+          hookedRename = true
+          pauseArchive = true
+          queueMicrotask(() => {
+            diskAtDeleteEntry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).rooms?.r1?.sessionId
+            memAtDeleteEntry = rt.state.rooms.r1?.sessionId
+            deletingPromise = rt.deleteRoom('r1')
+          })
+        }
+      }
+      return out
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fs.renameSync = realRenameSync
+      syncBuiltinESMExports()
+    })
+    await rt.followFolder({ roomId: 'r1' })
+    await archivePaused
+    assert.equal(hookedRename, true, 'folder switch must actually replace state.json via renameSync')
+    assert.equal(diskAtDeleteEntry, 's1', 'disk state.json must already hold new part s1 at deleteRoom entry')
+    assert.equal(memAtDeleteEntry, 's1', 'in-memory room.sessionId must already match disk s1 at deleteRoom entry')
+    // R7 P2: while archiving is paused inside `deleteRoom`, `group_relay` is already unscoped.
+    assert.equal(registeredOnR3.has('group_relay'), false, 'deleteRoom must unscope group_relay immediately upon entering deletingRooms')
+    releasePauseArchive()
+    await assert.rejects(deletingPromise, /EIO: gw1 archive failed/)
+    await settle()
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.rooms?.r1?.sessionId, 's1')
+    assert.equal(rt.state.rooms.r1?.sessionId, 's1')
+  }
+
+  // 10. R8 P2: If `rt.syncScopedTools()` throws on entry to `deleteRoom`, `finally`
+  //     must still clear `deletingRooms` so the room remains deletable on retry.
+  {
+    const { stop } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const origSync = rt.syncScopedTools
+    let throwOnce = true
+    rt.syncScopedTools = () => {
+      if (throwOnce) {
+        throwOnce = false
+        throw new Error('injected syncScopedTools failure')
+      }
+      return origSync?.()
+    }
+    try {
+      await assert.rejects(rt.deleteRoom('r1'), /injected syncScopedTools failure/)
+    } finally {
+      rt.syncScopedTools = origSync
+    }
+    assert.equal(rt.deletingRooms.has('r1'), false, 'deletingRooms must be cleared when syncScopedTools throws')
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+  }
+
+  // 11. R11/R12/R13 P1 & P2: Concurrent `deleteRoom` (paused before its archive loop) +
+  //     `deleteBot` with an archive EIO on `gw1` must reject the first `deleteRoom`, persist
+  //     `gw1` in `room.pendingArchiveSessions` in the SAME `deleteBot` state.json commit so
+  //     even a full host restart + reload before retrying `deleteRoom('r1')` still archives
+  //     `gw1`, AND `saveSection` must ignore a room that is currently being deleted.
+  {
+    const first = start(TEAM_WITH_ROOM_PARTS, { keepHome: true })
+    const home = first.home
+    let restarted
+    let firstStopped = false
+    t.after(async () => {
+      if (!firstStopped) try { await first.stop() } catch {}
+      if (restarted) try { await restarted.stop() } catch {}
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+    await rt.load()
+    first.archived.length = 0
+    const realArchive = first.ctx.workspaceRegistry.archiveSession
+    first.ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'gw1') throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
+    let releaseReports
+    const reportsPaused = new Promise((resolve) => {
+      const origReports = rt.forgetRoomReports
+      rt.forgetRoomReports = async (roomArg) => {
+        resolve()
+        await new Promise(r => { releaseReports = r })
+        return origReports?.(roomArg)
+      }
+    })
+    const deletingRoom = rt.deleteRoom('r1')
+    await reportsPaused
+    // R11 P2: saveSection must NOT attach `sectionId` onto a deleting room.
+    await rt.saveSection({ name: 'ShouldNotAttach', add: ['r1'] })
+    assert.equal(rt.state.rooms.r1?.sectionId, undefined, 'saveSection must ignore a room in deletingRooms')
+    // R11/R12/R13 P1: concurrent deleteBot drops `room.segments.w1` while `gw1` archive hits EIO.
+    await rt.deleteBot('w1')
+    releaseReports()
+    await assert.rejects(deletingRoom, /EIO: gw1 archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain intact after gw1 archive EIO')
+    assert.equal(first.archived.some(([sid]) => sid === 'gw1'), false)
+    await first.stop()
+    firstStopped = true
+
+    // Restart a fresh host on the same `home` (loading persisted `state.json` from disk).
+    restarted = start(undefined, { home, keepHome: true })
+    await rt.load()
+    assert.ok(rt.state.rooms.r1?.pendingArchiveSessions?.includes('gw1'),
+      'persisted room.pendingArchiveSessions must survive host restart')
+    await rt.deleteRoom('r1')
+    assert.ok(restarted.archived.some(([sid, opts]) => sid === 'gw1' && opts?.stopActivity === true),
+      `historical member segment gw1 must be archived after restart + retry: ${JSON.stringify(restarted.archived)}`)
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.equal(rt.botOf('w1'), undefined)
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {
@@ -1849,63 +2704,30 @@ test('buffered silent notes survive missing-Session recovery onto the fresh Sess
     },
     rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
   }
-  let failFlush = true
-  let flushes = 0
-  const { call, stop, injected } = start(team, {
+  const { call, stop } = start(team, {
     models: ['deepseek-v4-flash'],
     lost: new Set(['gone-session']),
-    flush: async () => {
-      flushes += 1
-      if (failFlush) {
-        failFlush = false
-        throw new Error('transient flush error')
-      }
-    },
   })
   t.after(stop)
   await call('state', {})
+  await rt.adoptLiveWork()
 
-  // Persisted silent note restored onto the missing Session stays buffered while owned.
-  const note = {
-    id: 'silent-note-1',
-    content: [{ type: 'text', text: '[Note from Peer · FYI only, no reply needed]\nKeep this note across recovery.' }],
-    source: { kind: 'ds-bot', role: 'note', exchangeId: 'ex-silent-1' },
-  }
-  await rt.restoreSilentNotes({ 'gone-session': [{ message: note }] })
-  assert.equal(injected.length, 0)
+  // Silent note dispatched while Session is missing persists durably in SQLite `fg:chief` inbox.
+  await rt.dispatchNote('fg:chief', '[Note from Peer · FYI only, no reply needed]\nKeep this note across recovery.', {
+    idempotencyKey: 'ex-silent-1',
+    dedupKey: 'ex-silent-1',
+  })
+  assert.equal(rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note').length, 1)
 
-  // First flush fails during `recover-session`, leaving `state.switching['gone-session']`
-  // with `missing: true` for `handOnHeld` retry; no note is dropped.
+  // Missing-Session recovery rebinds `fg:chief` to the fresh Session and keeps the unread silent note intact!
   const recovered = await call('recover-session', { botId: 'chief' })
   assert.equal(recovered.ok, true)
   const freshId = recovered.value.sessionId
   assert.notEqual(freshId, 'gone-session')
-  assert.equal(rt.state.switching['gone-session']?.missing, true)
-  assert.equal(flushes, 1)
-
-  // Retry path (`handOnHeld`) flushes the migrated silent note onto the fresh Session
-  // without duplicating it and clears the recovery record.
-  await rt.heldBack()
-  assert.equal(flushes, 2)
-  const delivered = injected.filter(entry => entry.sessionId === freshId && entry.message?.source?.exchangeId === 'ex-silent-1')
-  assert.equal(delivered.length, 1)
-  assert.equal(rt.state.switching['gone-session'], undefined)
-
-  // Direct recovery path (when flush succeeds immediately) also moves silent notes
-  // before dropping the lost Session from `chatOwners`.
-  const direct = start(team, {
-    models: ['deepseek-v4-flash'],
-    lost: new Set(['gone-session']),
-  })
-  t.after(direct.stop)
-  await direct.call('state', {})
-  await rt.restoreSilentNotes({ 'gone-session': [{ message: note }] })
-  const directRecovered = await direct.call('recover-session', { botId: 'chief' })
-  assert.equal(directRecovered.ok, true)
-  assert.deepEqual(
-    direct.injected.filter(entry => entry.sessionId === directRecovered.value.sessionId).map(entry => entry.message?.source?.exchangeId),
-    ['ex-silent-1'],
-  )
+  assert.equal(rt.coordDb.getForegroundWork('chief')?.sessionId, freshId)
+  const notesAfter = rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note')
+  assert.equal(notesAfter.length, 1)
+  assert.equal(notesAfter[0].dedupKey, 'ex-silent-1')
   assert.equal(rt.state.switching['gone-session'], undefined)
 })
 
@@ -1976,64 +2798,53 @@ test('persisted silent notes survive missing-Session recovery when recovery runs
     rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
   }
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-roster-race-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let first
+  let second
+  t.after(async () => {
+    await second?.stop()
+    await first?.stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
 
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
-
-  // Boot with the silent note ONLY persisted on disk under `gone-session` (not in memory).
-  const first = start(team, {
+  // Boot with legacy silent note persisted on disk under `gone-session`.
+  first = start(team, {
     home,
     keepHome: true,
     inflight: { turns: {}, queued: {}, silent: { 'gone-session': [{ message: note }] } },
     models: ['deepseek-v4-flash'],
     lost: new Set(['gone-session']),
   })
-  t.after(first.stop)
 
   await first.call('state', {})
-  assert.equal(first.injected.length, 0, 'startup replay timer has not fired yet')
+  await first.rt.adoptLiveWork()
 
-  // Trigger missing-Session recovery BEFORE the 3s startup replay timer fires.
+  // Recover missing Session -> `fg:chief` rebounds to `freshId` while preserving the migrated SQLite note once.
   const recovered = await first.call('recover-session', { botId: 'chief' })
   assert.equal(recovered.ok, true)
   const freshId = recovered.value.sessionId
   assert.notEqual(freshId, 'gone-session')
-  assert.deepEqual(
-    first.injected.filter(entry => entry.sessionId === freshId).map(entry => entry.message?.source?.exchangeId),
-    ['ex-startup-race-1'],
-  )
+  assert.equal(first.rt.coordDb.getForegroundWork('chief')?.sessionId, freshId)
+  const notes = first.rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note')
+  assert.equal(notes.length, 1)
+  assert.match(notes[0].bodyPreview, /Do not lose me before startup replay\./)
   assert.equal(first.rt.state.switching['gone-session'], undefined)
 
-  // Now let startup replay (`resumeAll` -> `restoreSilentNotes`) and `heldBack` fire:
-  // the note must not be dropped or duplicated.
-  t.mock.timers.tick(3500)
-  await first.rt.flushInflight?.()
-  t.mock.timers.reset()
-  await settle()
-  assert.deepEqual(
-    first.injected.filter(entry => entry.sessionId === freshId).map(entry => entry.message?.source?.exchangeId),
-    ['ex-startup-race-1'],
-  )
+  // Acknowledge the note on `freshId`; a subsequent restart must not replay or duplicate it.
+  first.rt.coordDb.ackInboxSeq('fg:chief', notes[0].seq)
   await first.stop()
 
-  // A subsequent restart on the same home must not replay the already-delivered note.
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const second = start(undefined, {
+  second = start(undefined, {
     home,
     keepHome: true,
     models: ['deepseek-v4-flash'],
     lost: new Set(['gone-session']),
   })
-  t.after(second.stop)
   await second.call('state', {})
-  t.mock.timers.tick(3500)
-  t.mock.timers.reset()
-  await settle()
-  assert.equal(second.injected.length, 0)
+  await second.rt.adoptLiveWork()
+  assert.equal(second.rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note').length, 0)
 })
 
-test('missing-Session recovery commits replacement ownership before removing silent notes across crash boundaries', async (t) => {
+test('missing-Session recovery commits replacement ownership before rebinding silent notes across crash boundaries', async (t) => {
   const note = {
     id: 'silent-crash-window-1',
     content: [{ type: 'text', text: '[Note from Peer · FYI only, no reply needed]\nSurvive any crash boundary.' }],
@@ -2052,8 +2863,8 @@ test('missing-Session recovery commits replacement ownership before removing sil
     rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
   })
 
-  // 1) Failure/crash BEFORE `rt.save()` commits: persisted silent notes must stay under
-  //    `gone-session` (never deleted or moved onto an unowned replacement Session).
+  // 1) Failure/crash BEFORE `rt.save()` commits: `state.json` and `fg:chief` keep `gone-session`
+  //    and the durable silent note stays intact in SQLite (never rebound to an uncommitted Session).
   const homeBeforeSave = mkdtempSync(join(tmpdir(), 'ds-bot-roster-crash-before-'))
   const statePathBeforeSave = join(homeBeforeSave, 'state.json')
   const origRename = fsp.rename
@@ -2065,13 +2876,17 @@ test('missing-Session recovery commits replacement ownership before removing sil
     return origRename(from, to)
   }
   syncBuiltinESMExports()
-  t.after(() => {
+  let beforeCrash
+  let afterPreSaveCrash
+  t.after(async () => {
+    await afterPreSaveCrash?.stop()
+    await beforeCrash?.stop()
     fsp.rename = origRename
     syncBuiltinESMExports()
     rmSync(homeBeforeSave, { recursive: true, force: true, maxRetries: 5 })
   })
 
-  const beforeCrash = start(makeTeam(), {
+  beforeCrash = start(makeTeam(), {
     home: homeBeforeSave,
     keepHome: true,
     inflight: { turns: {}, queued: {}, silent: { 'gone-session': [{ message: note }] } },
@@ -2079,45 +2894,43 @@ test('missing-Session recovery commits replacement ownership before removing sil
     lost: new Set(['gone-session']),
   })
   await beforeCrash.call('state', {})
+  await beforeCrash.rt.adoptLiveWork()
   failStateRename = true
   const failedRecover = await beforeCrash.call('recover-session', { botId: 'chief' })
   assert.equal(failedRecover.ok, false)
-  assert.equal(beforeCrash.injected.length, 0, 'no silent note may flush to an uncommitted replacement Session')
-  await beforeCrash.rt.flushInflight?.()
   const stateStillOld = JSON.parse(readFileSync(statePathBeforeSave, 'utf8'))
   assert.equal(stateStillOld.bots.chief.sessionId, 'gone-session')
-  const inflightStillOld = JSON.parse(readFileSync(join(homeBeforeSave, 'inflight.json'), 'utf8'))
-  assert.equal(inflightStillOld.silent?.['gone-session']?.length, 1)
+  assert.equal(beforeCrash.rt.coordDb.getForegroundWork('chief')?.sessionId, 'gone-session')
+  assert.equal(beforeCrash.rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note').length, 1)
   await beforeCrash.stop()
 
-  // Restart after pre-save crash: `gone-session` is still owned, and recovery delivers the note once.
+  // Restart after pre-save crash: `state.json` commits `freshId` BEFORE `rebindSession` runs.
   failStateRename = false
-  const afterPreSaveCrash = start(undefined, {
+  afterPreSaveCrash = start(undefined, {
     home: homeBeforeSave,
     keepHome: true,
     models: ['deepseek-v4-flash'],
     lost: new Set(['gone-session']),
   })
-  t.after(afterPreSaveCrash.stop)
   await afterPreSaveCrash.call('state', {})
-  let diskStateAtMove
-  const origMove = afterPreSaveCrash.rt.moveSilentNotes
-  afterPreSaveCrash.rt.moveSilentNotes = (...args) => {
-    diskStateAtMove = JSON.parse(readFileSync(statePathBeforeSave, 'utf8'))
-    return origMove(...args)
+  await afterPreSaveCrash.rt.adoptLiveWork()
+  let diskStateAtRebind
+  const origRebind = afterPreSaveCrash.rt.coordDb.rebindSession.bind(afterPreSaveCrash.rt.coordDb)
+  afterPreSaveCrash.rt.coordDb.rebindSession = (...args) => {
+    diskStateAtRebind = JSON.parse(readFileSync(statePathBeforeSave, 'utf8'))
+    return origRebind(...args)
   }
   const recoveredAfterRestart = await afterPreSaveCrash.call('recover-session', { botId: 'chief' })
   assert.equal(recoveredAfterRestart.ok, true)
   const freshAfterRestart = recoveredAfterRestart.value.sessionId
-  assert.equal(diskStateAtMove?.bots?.chief?.sessionId, freshAfterRestart, 'state.json must own freshId before moveSilentNotes runs')
-  assert.equal(diskStateAtMove?.switching?.['gone-session']?.missing, true, 'state.json must persist recovery lineage before moveSilentNotes runs')
-  assert.deepEqual(
-    afterPreSaveCrash.injected.filter(entry => entry.sessionId === freshAfterRestart).map(entry => entry.message?.source?.exchangeId),
-    ['ex-crash-window-1'],
-  )
+  assert.equal(diskStateAtRebind?.bots?.chief?.sessionId, freshAfterRestart, 'state.json must own freshId before coordDb.rebindSession runs')
+  assert.equal(diskStateAtRebind?.switching?.['gone-session']?.missing, true, 'state.json must persist recovery lineage before rebinding')
+  assert.equal(afterPreSaveCrash.rt.coordDb.getForegroundWork('chief')?.sessionId, freshAfterRestart)
+  assert.equal(afterPreSaveCrash.rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note').length, 1)
 
   // 2) Crash AFTER `rt.save()` committed `fresh-committed` + `state.switching['gone-session']`,
-  //    BEFORE `moveSilentNotes` removed `gone-session`'s persisted silent note.
+  //    BEFORE legacy `inflight.silent['gone-session']` was migrated: startup maps `gone-session`
+  //    via `switching` onto `fg:chief` (`fresh-committed`) without dropping or duplicating!
   const postSaveTeam = {
     ...makeTeam(),
     bots: {
@@ -2129,55 +2942,23 @@ test('missing-Session recovery commits replacement ownership before removing sil
     },
     switching: { 'gone-session': { botId: 'chief', missing: true } },
   }
-
-  // 2a) Restart where startup replay (`resumeAll` -> `restoreSilentNotes`) runs first:
   const homePostSaveReplay = mkdtempSync(join(tmpdir(), 'ds-bot-roster-crash-after-a-'))
-  t.after(() => rmSync(homePostSaveReplay, { recursive: true, force: true, maxRetries: 5 }))
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
-  const restartA = start(postSaveTeam, {
+  let restartA
+  t.after(async () => {
+    await restartA?.stop()
+    rmSync(homePostSaveReplay, { recursive: true, force: true, maxRetries: 5 })
+  })
+  restartA = start(postSaveTeam, {
     home: homePostSaveReplay,
     keepHome: true,
     inflight: { turns: {}, queued: {}, silent: { 'gone-session': [{ message: note }] } },
     models: ['deepseek-v4-flash'],
     lost: new Set(['gone-session']),
   })
-  t.after(restartA.stop)
   await restartA.call('state', {})
-  t.mock.timers.tick(3500)
-  t.mock.timers.reset()
-  await until(() => restartA.injected.some(entry => entry.sessionId === 'fresh-committed'))
-  await settle()
-  assert.deepEqual(
-    restartA.injected.filter(entry => entry.sessionId === 'fresh-committed').map(entry => entry.message?.source?.exchangeId),
-    ['ex-crash-window-1'],
-  )
-  assert.equal(restartA.rt.state.switching['gone-session'], undefined)
-
-  // 2b) Restart where `handOnHeld` runs BEFORE the 3s startup replay timer fires (e.g. schedules attach early):
-  const homePostSaveHeld = mkdtempSync(join(tmpdir(), 'ds-bot-roster-crash-after-b-'))
-  t.after(() => rmSync(homePostSaveHeld, { recursive: true, force: true, maxRetries: 5 }))
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const restartB = start(postSaveTeam, {
-    home: homePostSaveHeld,
-    keepHome: true,
-    inflight: { turns: {}, queued: {}, silent: { 'gone-session': [{ message: note }] } },
-    models: ['deepseek-v4-flash'],
-    lost: new Set(['gone-session']),
-  })
-  t.after(restartB.stop)
-  await restartB.call('state', {})
-  await restartB.rt.heldBack()
-  assert.deepEqual(
-    restartB.injected.filter(entry => entry.sessionId === 'fresh-committed').map(entry => entry.message?.source?.exchangeId),
-    ['ex-crash-window-1'],
-  )
-  assert.equal(restartB.rt.state.switching['gone-session'], undefined)
-  t.mock.timers.tick(3500)
-  t.mock.timers.reset()
-  await settle()
-  assert.deepEqual(
-    restartB.injected.filter(entry => entry.sessionId === 'fresh-committed').map(entry => entry.message?.source?.exchangeId),
-    ['ex-crash-window-1'],
-  )
+  await restartA.rt.adoptLiveWork()
+  assert.equal(restartA.rt.coordDb.getForegroundWork('chief')?.sessionId, 'fresh-committed')
+  const migratedNotes = restartA.rt.coordDb.listInbox('fg:chief', { unreadOnly: true }).filter(m => m.kind === 'note')
+  assert.equal(migratedNotes.length, 1)
+  assert.match(migratedNotes[0].bodyPreview, /Survive any crash boundary\./)
 })

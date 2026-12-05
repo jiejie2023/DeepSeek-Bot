@@ -79,6 +79,11 @@ let seq = 0
 
 const textOf = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map(block => (block.type === 'text' ? block.text : '')).join('\n') : ''
+function commandText(content) {
+  const value = textOf(content).trim()
+  // Each non-waking group notice has a header and one body line. It can precede the next command.
+  return value.replace(/^(?:\[Group chat "[^\n]*" · body @Name woke nobody · no reply needed\]\r?\n[^\n]*(?:\n\s*|$))+/, '') || value
+}
 const systemText = system => typeof system === 'string' ? system
   : Array.isArray(system) ? system.map(block => block.text ?? '').join('\n') : ''
 
@@ -130,7 +135,8 @@ function decide(body) {
   }).filter(message => message.role !== 'user' || message.content.length > 0)
   const last = messages.at(-1)
   const blocks = Array.isArray(last?.content) ? last.content : []
-  if (last?.role === 'user' && textOf(last.content).trim() === '代码模式烟测') {
+  const userText = commandText(last?.content)
+  if (last?.role === 'user' && userText === '代码模式烟测') {
     return tools.has('run_code')
       ? [tool('run_code', { code: 'console.log((await tools.bash({command: "printf CODE_MODE_OK", description: "Code-mode smoke"})).stdout.text)', description: 'Code-mode smoke' })]
       : [text('Code-mode is off.')]
@@ -208,24 +214,24 @@ function decide(body) {
     const used = call?.content.find(b => b.type === 'tool_use' && b.id === result.tool_use_id) ?? call?.content.find(b => b.type === 'tool_use')
     if (used?.name === 'run_code') return [text(`Code-mode ${result.is_error ? 'failed' : 'ok'}: ${resultText}`)]
     // "长任务 N [K]": N steps in one turn, each adding about K thousand characters (default 4).
-    const openerAt = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(textOf(m.content).trimStart()))
+    const openerAt = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(commandText(m.content)))
     if (openerAt !== -1 && used?.name === 'list_bots') {
-      const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(textOf(messages[openerAt].content).trimStart())
+      const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(commandText(messages[openerAt].content))
       const steps = Number(task[1])
       const size = Number(task[2] ?? 4)
       const done = messages.slice(openerAt + 1).filter(isResults).length
       if (done < steps) return [text(filler(size * 1000, `步骤${done + 1}`)), tool('list_bots', {})]
       return [text(`长任务做完了，一共 ${done} 步。`)]
     }
-    // "慢活 N": runs list_bots first (marking toolCount >= 1) then waits N seconds before finishing.
-    const slowAsked = messages.map(m => (m.role === 'user' ? textOf(m.content).trim() : '')).filter(Boolean).at(-1) ?? ''
+    // "慢活 N": runs list_bots, then waits N seconds before replying.
+    const slowAsked = messages.map(m => (m.role === 'user' ? commandText(m.content) : '')).filter(Boolean).at(-1) ?? ''
     const slowJob = /^慢活\s+(\d+)/.exec(slowAsked)
     if (slowJob && used?.name === 'list_bots') {
       return Object.assign([text(`慢活已完成，耗时 ${slowJob[1]} 秒。`)], { delay: Number(slowJob[1]) * 1000 })
     }
     // "看网页结构 [N]": answer with the first N lines (default 40) of what read_browser
     // returned, fenced so the chat shows the Markdown as text.
-    const asked = messages.map(m => (m.role === 'user' ? textOf(m.content).trim() : '')).filter(Boolean).at(-1) ?? ''
+    const asked = messages.map(m => (m.role === 'user' ? commandText(m.content) : '')).filter(Boolean).at(-1) ?? ''
     const structure = /^看网页结构(?:\s+(\d+))?/.exec(asked)
     if (structure && used?.name === 'read_browser') {
       return [text(`读到的结果（前 ${Number(structure[1] ?? 40)} 行）：\n\n~~~~text\n${resultText.split('\n').slice(0, Number(structure[1] ?? 40)).join('\n')}\n~~~~`)]
@@ -307,7 +313,6 @@ function decide(body) {
     }
   }
 
-  const userText = textOf(last?.content).trim()
   // "撑爆": the provider rejects the request as past its window.
   if (userText.startsWith('撑爆')) return 'overflow'
   // A file in the message (a long Bot message, a file the user sent): DSH gives its saved
@@ -317,9 +322,9 @@ function decide(body) {
   // "长任务" keeps stepping when a Bot message splices into its turn (a relayed
   // note); only a fresh opener or "[Stopped by" ends it. A spliced "[Message
   // from X]" is taken into account there; it is answered in a turn of its own.
-  const longOpener = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(textOf(m.content).trimStart()))
+  const longOpener = messages.findLastIndex(m => m.role === 'user' && !isResults(m) && /^长任务\s*\d+/.test(commandText(m.content)))
   if (longOpener !== -1 && /^\[(?:Message|Reply|Work(?:\s+#W\d+)?(?:\s+completed\s+by|\s+from)) /.test(userText)) {
-    const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(textOf(messages[longOpener].content).trimStart())
+    const task = /^长任务\s*(\d+)(?:\s+(\d+))?/.exec(commandText(messages[longOpener].content))
     const steps = Number(task[1])
     const size = Number(task[2] ?? 4)
     const done = messages.slice(longOpener + 1).filter(isResults).length
@@ -372,12 +377,14 @@ function decide(body) {
     const said = lines.slice(openAt + 1)
       .map(line => /^[^:\n]{1,40}: \D*?(\d+)/.exec(line)?.[1])
       .filter(Boolean).map(Number)
-    const mentioner = /^\[Group chat [^\]]*· (\S+) mentioned you\]/.exec(userText)?.[1]
+    const mentioner = /^\[Group chat [^\]]*· (\S+) (?:mentioned you|delegated a task to you)\]/.exec(userText)?.[1]
     const latestMembersLine = [...messages].reverse()
       .filter(m => m.role === 'user')
       .map(m => /^Members: .*/m.exec(textOf(m.content))?.[0])
       .find(Boolean) ?? ''
-    const peer = /^Members: the user, ([^,\n]+?)(?:,| and you)/.exec(latestMembersLine)?.[1]?.replace(/ \(admin\)$/, '')
+    const peersMatch = /^Members: the user, ([^\n]+?) and you/.exec(latestMembersLine)?.[1]
+    const peers = peersMatch ? peersMatch.split(/,\s*/).map(name => name.replace(/ \(admin\)$/, '').trim()).filter(Boolean) : []
+    const peer = peers[0] ?? /^Members: the user, ([^,\n]+?)(?:,| and you)/.exec(latestMembersLine)?.[1]?.replace(/ \(admin\)$/, '')
     const room = /^\[Group chat "([^"]+)"/.exec(userText)?.[1] ?? ''
     const leads = /^Members: .* and you \(admin\)\./.test(latestMembersLine)
     if (userText.includes('route-contract:')) {
@@ -418,35 +425,66 @@ function decide(body) {
     if (/提权/.test(userLine) && !leads && shell) {
       return [text('这一步要写工作区外的文件，我申请一次提权。'), tool(shell, { command: 'echo ok', description: '在工作区外写一个测试文件', justification: ESCALATION, sandbox_permissions: 'danger-full-access' })]
     }
-    // "派活 N": the admin hands a member N seconds of work: a file lookup, then a model
-    // step that takes N seconds. The member posts the result when done, and the admin
-    // answers the result.
-    const handed = /^\S+: @(\S+) 干活 (\d+)/m.exec(block)
+    // "派活 N": the admin hands a member N seconds of work via delegate_work: a file lookup,
+    // then a model step that takes N seconds. The member posts the result when done, and
+    // the admin answers the result.
+    const handed = /(?:^|\n)[^\n]*?(?:@(\S+)\s+)?干活\s+(\d+)/m.exec(block) ?? /干活\s+(\d+)/.exec(userText)
+    const handedSeconds = handed ? (handed[2] ?? handed[1]) : undefined
     const lookup = ['glob', 'grep', 'read'].find(name => tools.has(name))
-    if ((ask = /派活\s*(\d+)/.exec(userLine)) && leads && peer) return [text(`@${peer} 干活 ${ask[1]}`)]
-    if (handed?.[1] === me && mentioner && lookup) return [tool(lookup, { pattern: `${HANDED_WORK}-${handed[2]}-*` })]
-    const steps = /^\S+: @(\S+) 分步干活 (\d+)/m.exec(block)
-    if ((ask = /分步\s*(\d+)/.exec(userLine)) && leads && peer) return [text(`@${peer} 分步干活 ${ask[1]}`)]
-    if (steps?.[1] === me && mentioner && lookup) return [text('收到，我先看看目录。'), tool(lookup, { pattern: `${STEPPED_WORK}-1-${steps[2]}-*` })]
+    if ((ask = /派活\s*(\d+)/.exec(userLine)) && leads && peer) {
+      return tools.has('delegate_work')
+        ? [tool('delegate_work', { to: peer, goal: `干活 ${ask[1]}` })]
+        : [text(`@${peer} 干活 ${ask[1]}`)]
+    }
+    if (handedSeconds && mentioner && lookup && (handed[1] === undefined || handed[1] === me || handed[2] === undefined)) {
+      return [tool(lookup, { pattern: `${HANDED_WORK}-${handedSeconds}-*` })]
+    }
+    const steps = /(?:^|\n)[^\n]*?(?:@(\S+)\s+)?分步干活\s+(\d+)/m.exec(block) ?? /分步干活\s+(\d+)/.exec(userText)
+    const stepsSeconds = steps ? (steps[2] ?? steps[1]) : undefined
+    if ((ask = /分步\s*(\d+)/.exec(userLine)) && leads && peer) {
+      return tools.has('delegate_work')
+        ? [tool('delegate_work', { to: peer, goal: `分步干活 ${ask[1]}` })]
+        : [text(`@${peer} 分步干活 ${ask[1]}`)]
+    }
+    if (stepsSeconds && mentioner && lookup && (steps[1] === undefined || steps[1] === me || steps[2] === undefined)) {
+      return [text('收到，我先看看目录。'), tool(lookup, { pattern: `${STEPPED_WORK}-1-${stepsSeconds}-*` })]
+    }
     if (/分步干完了/.test(block) && leads) return [text('收到，辛苦了。')]
-    if (/^\S+: 干完了/.test(userLine) && leads) return [text('收到，辛苦了。')]
-    // Ping-pong: whoever is mentioned mentions back, to exercise the loop guard.
-    if (/来回|回你/.test(block)) return [text(mentioner ? `@${mentioner} 回你` : leads && peer ? `@${peer} 来回` : '[PASS]')]
+    if ((/^\S+: 干完了/.test(userLine) || /干完了，用了/.test(block)) && leads) return [text('收到，辛苦了。')]
+    // Ping-pong: whoever is delegated delegates back, to exercise wait-cycle / stagnation guards.
+    if (/来回|回你/.test(block)) {
+      if (tools.has('delegate_work')) {
+        if (mentioner) return [tool('delegate_work', { to: mentioner, goal: '回你' })]
+        if (leads && peer) return [tool('delegate_work', { to: peer, goal: '来回' })]
+        return [text('[PASS]')]
+      }
+      return [text(mentioner ? `@${mentioner} 回你` : leads && peer ? `@${peer} 来回` : '[PASS]')]
+    }
+    if (/讨论/.test(userLine)) {
+      if (leads) {
+        return tools.has('delegate_work') && peers.length > 0
+          ? [text('大家各说一句。'), ...peers.map(name => tool('delegate_work', { to: name, goal: '大家各说一句。' }))]
+          : [text('@all 大家各说一句。')]
+      }
+      return [text('我觉得可以。')]
+    }
     if (mentioner) return [text('进度正常，今天能交。')]
-    if (/安排/.test(userLine)) return [text(leads && peer ? `@${peer} 你先说说进度。` : '[PASS]')]
+    if (/安排/.test(userLine)) {
+      if (!leads || !peer) return [text('[PASS]')]
+      return tools.has('delegate_work')
+        ? [tool('delegate_work', { to: peer, goal: '你先说说进度。' })]
+        : [text(`@${peer} 你先说说进度。`)]
+    }
     // 调用 <tool> <json> in a group: the same generic trigger as in a Bot's own chat,
     // so a member's turn can drive a real tool (a write, a shell command) in the group.
     if ((ask = /调用\s*(\S+)(?:\s+([\s\S]+))?/.exec(userLine))) {
       if (!tools.has(ask[1])) return [text(`The tool ${ask[1]} is not in my tool list.`)]
       try { return [tool(ask[1], ask[2] ? JSON.parse(ask[2]) : {})] } catch { return [text(`Bad JSON for ${ask[1]}.`)] }
     }
-    if (/讨论/.test(userLine)) return [text(leads ? '@all 大家各说一句。' : '我觉得可以。')]
     return [text(`${me}：${leads ? '我是群管理员，需要拍板时找我。' : '我负责自己那一摊，有需要直接点我。'}`)]
   }
   // Secret cards: ask for a key, and use it once the card says it is saved or allowed.
   if (userText.startsWith('[Secret card]')) return secretNote(userText, tools)
-  if (userText.startsWith('[Background task ·')) return [text(`后台任务已完成，共继承 ${messages.length} 条消息。`)]
-  if (userText.startsWith('[Background task report ·')) return [text(`已收到后台任务汇报：${userText.split('\n').slice(1).join(' ').slice(0, 120)}`)]
   // Multiline: a runtime-context or policy notice can share the user's message.
   const secretAsk = /^要密钥(?:[ \t]+([A-Za-z][\w]*))?/m.exec(userText)
   if (secretAsk && tools.has('request_secret')) {

@@ -9,18 +9,18 @@ import { createPortal } from 'react-dom'
 import { BotMark } from './mark.js'
 import { STORAGE } from './storage.js'
 import { MIN_CHAT } from './frame-layout.js'
-import { chatRoom } from './frame-watch.js'
+import { chatRoom } from './chat-room.js'
 import { SPRING_LEAD, SPRING_POP, SPRING_SHAPE, SPRING_TAP, SPRING_TRAIL, reducedMotion, spring, stepMenuFocus, useLinger, useMorph } from './motion.js'
 import { FLIGHT_ENDS, INTENT_MS, createFlight, flightEnd, flightStart, planFlight, uniqueIds } from './mark-flight.js'
 import { DetailsDrawer } from './details-drawer.js'
 import { SideChatView } from './side-chat.js'
-import { TaskReaderView } from './bot-tasks.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
 import { FolderIcon, SideIcon, TerminalIcon } from './icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
 import { t } from './i18n.js'
 import { rectsOverlap } from './browser-overlap.js'
-import { ESCAPE_PRIORITY, topEscapePriority, useEscape } from './overlay-hooks.js'
+import { browserPaneMode } from './browser-plugin-mode.js'
+import { ESCAPE_PRIORITY, topEscapePriority, useEscape, useInert } from './overlay-hooks.js'
 
 export { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost }
 
@@ -52,6 +52,7 @@ const CloseIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
 export const PlusTabIcon = icon(['M10 4.5v11M4.5 10h11'], 1.75)
 const LockIcon = icon(['M6.5 9V7a3.5 3.5 0 0 1 7 0v2', 'M5.5 9h9v7h-9z'])
 const ImportIcon = icon(['M10 3.5v8', 'M6.75 8.5L10 11.75l3.25-3.25', 'M4.5 13.25v1.25A1.5 1.5 0 0 0 6 16h8a1.5 1.5 0 0 0 1.5-1.5v-1.25'])
+const OpenExternalIcon = icon(['M11 4h5v5', 'M16 4l-7 7', 'M15 11.5V15a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V6.5A1.5 1.5 0 0 1 5.5 5H9'])
 
 /** A page's favicon, or the globe while there is none or it fails to load. */
 export function Favicon({ src, className }) {
@@ -179,6 +180,8 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const pages = useBrowserPages(map => map)
   const wsTabs = workspace?.tabs ?? []
   const wsActive = workspace?.active ?? null
+  const [tabMenu, setTabMenu] = useState(null)
+  const tabMenuRef = useRef(null)
   const wrap = useRef(null)
   const ind = useRef(null)
   const spot = useRef(null)
@@ -186,6 +189,23 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const isStickyBot = useRef(false)
   const watcher = useRef(null)
   const observed = useRef(new Set())
+  useEscape(() => setTabMenu(null), Boolean(tabMenu), { priority: ESCAPE_PRIORITY.MENU })
+  useEffect(() => {
+    if (!tabMenu) return undefined
+    const onDown = (event) => {
+      if (tabMenuRef.current?.contains?.(event.target)) return
+      setTabMenu(null)
+    }
+    const onKey = (event) => {
+      stepMenuFocus(tabMenuRef.current, event)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [tabMenu])
   const stripKey = [
     hasSubjectDetails ? (bot?.name ?? roomSubject?.name ?? '') : '',
     ids.map(tabId => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join('\0'),
@@ -299,12 +319,16 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
       box.removeEventListener?.('wheel', onWheel)
     }
   }, [])
-  const items = stripMenuKeys({
+  const baseItems = stripMenuKeys({
     canBrowse,
     canSide: Boolean(bot),
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true,
   }).map(key => menuItemFor(key, actions, key === 'browser' || key === 'new-tab' ? browserId : subject))
+  const extraItems = Array.isArray(workspace?.menuItems) ? workspace.menuItems.filter(Boolean) : []
+  const items = extraItems.length > 0
+    ? (baseItems.length > 0 ? [...baseItems, { sep: true }, ...extraItems] : extraItems)
+    : baseItems
   // `data-window-drag` is the shell's window drag-row mark on macOS: base.css turns it
   // into the drag geometry, and the shell's watcher re-collects that geometry while the
   // panel slides in. The rule in styles.js declares the same row for a shell without it.
@@ -370,7 +394,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onClick: () => { actions.closeTask?.() },
           }, '×'))
         : null,
-      wsTabs.map((tab) => {
+      wsTabs.map((tab, tabIndex) => {
         const on = view === 'workspace' && tab.id === wsActive
         const closable = tab.closable !== false
         return h('div', {
@@ -379,7 +403,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
         },
           h('button', {
             type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: tab.label,
+            title: tab.title ?? tab.label,
             onClick: () => {
               if (view !== 'workspace') onView('workspace')
               workspace.onSelect?.(tab.id)
@@ -387,6 +411,11 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onAuxClick: closable
               ? (event) => { if (event.button === 1) { event.preventDefault(); workspace.onCloseTab?.(tab.id) } }
               : undefined,
+            onContextMenu: (event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              setTabMenu({ tabId: tab.id, index: tabIndex, closable, x: event.clientX, y: event.clientY })
+            },
           },
             tab.icon ? h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(tab.icon)) : null,
             h('span', { className: 'bt-ptab-title' }, tab.label)),
@@ -398,6 +427,55 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             : null)
       }),
       h('span', { ref: ind, className: 'bt-ptab-ind', 'aria-hidden': true })),
+    tabMenu ? (() => {
+      const otherClosable = wsTabs.filter(item => item.id !== tabMenu.tabId && item.closable !== false)
+      const rightClosable = wsTabs.slice(tabMenu.index + 1).filter(item => item.closable !== false)
+      const closeOthers = () => {
+        setTabMenu(null)
+        if (typeof workspace?.onCloseOtherTabs === 'function') workspace.onCloseOtherTabs(tabMenu.tabId)
+        else for (const item of otherClosable) workspace?.onCloseTab?.(item.id)
+      }
+      const closeToRight = () => {
+        setTabMenu(null)
+        if (typeof workspace?.onCloseTabsToRight === 'function') workspace.onCloseTabsToRight(tabMenu.tabId)
+        else for (const item of rightClosable) workspace?.onCloseTab?.(item.id)
+      }
+      const left = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.x, window.innerWidth - 180)) : tabMenu.x
+      const top = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.y, window.innerHeight - 130)) : tabMenu.y
+      const menuNode = h('div', {
+        ref: tabMenuRef,
+        className: 'bt-menu bt-ptab-menu',
+        role: 'menu',
+        'aria-label': t('Tab actions'),
+        style: { left, top },
+      },
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close',
+        disabled: !tabMenu.closable,
+        onClick: () => { setTabMenu(null); workspace?.onCloseTab?.(tabMenu.tabId) },
+      }, h('span', { className: 'bt-menu-label' }, t('Close'))),
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close-others',
+        disabled: otherClosable.length === 0,
+        onClick: closeOthers,
+      }, h('span', { className: 'bt-menu-label' }, t('Close Others'))),
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close-right',
+        disabled: rightClosable.length === 0,
+        onClick: closeToRight,
+      }, h('span', { className: 'bt-menu-label' }, t('Close to Right'))))
+      const portalTarget = typeof document !== 'undefined' && document?.body ? document.body : null
+      return portalTarget ? createPortal(menuNode, portalTarget) : menuNode
+    })() : null,
     // `+` sits right after the tabs (and pins before Close on overflow); Close stays right-aligned.
     items.length > 0 ? h(PanelMenu, { items, className: 'bt-ptab-new', 'aria-label': t('New tab') }) : null,
     h('button', { type: 'button', className: 'bt-icon-btn bt-ptab-close', 'aria-label': t('Close panel'), title: t('Close panel'), onClick: () => actions.closePanel() }, h(CloseIcon)))
@@ -427,9 +505,11 @@ export function shouldCheckBrowserCover(records) {
   })
 }
 
+export { browserPaneMode }
+
 // The browser view: toolbar (back, forward, reload/stop, address) over the frame
 // the guest webview covers.
-export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, useBrowserPages, hold }) {
+export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, useBrowserPages, hold, browserSlot }) {
   const browserId = ownerId ?? bot?.id ?? ''
   const page = useBrowserPages(pages => pages[tabId ?? '']) ?? EMPTY_PAGE
   const pageUrl = visibleUrl(page.url)
@@ -523,15 +603,20 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
   const editing = draft !== null
   useEscape(() => { setDraft(null); input.current?.blur() }, editing, { priority: ESCAPE_PRIORITY.INLINE_ACTION })
   const secure = /^https:/i.test(pageUrl)
+  const paneMode = browserPaneMode(browserSlot, hold)
   const viewLabel = bot ? t("{name}'s browser", { name: bot.name }) : t('Browser')
   return h('div', { className: 'bt-panel-view bt-panel-browser', 'aria-label': viewLabel },
-    bot && actions.browserTakeover ? h('div', { className: 'bt-browser-takeover', 'data-held': hold?.by === 'user' || undefined },
+    bot && actions.browserTakeover && paneMode.showTakeover ? h('div', { className: 'bt-browser-takeover', 'data-held': hold?.by === 'user' || undefined },
       h('span', null, hold?.by === 'user' ? t('You control this browser') : hold?.by === 'bot' ? t('The Bot handed this browser to you: {reason}', { reason: hold.reason }) : t('The Bot controls this browser')),
       hold?.by
         ? h('button', { type: 'button', onClick: () => void actions.browserGiveBack(bot.id) }, t('Give back'))
         : h('span', { className: 'bt-browser-takeover-actions' },
             h('button', { type: 'button', onClick: () => void actions.browserTakeover(bot.id) }, t('Take over')),
-            h('button', { type: 'button', onClick: () => void actions.browserStop(bot.id) }, t('Stop')))) : null,
+            h('button', { type: 'button', onClick: () => void actions.browserStop(bot.id) }, t('Stop'))))
+      : bot && paneMode.isExternal ? h('div', { className: 'bt-browser-takeover', 'data-external': '' },
+        h('span', null, t('{name} opens in an external window, not this sidebar', { name: paneMode.activeLabel })),
+        actions.openSettings ? h('button', { type: 'button', onClick: () => actions.openSettings('plugins', 'browser') }, t('Switch')) : null)
+        : null,
     h('div', { className: 'bt-browser-bar' },
       h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back'), title: t('Back'), disabled: !page.canGoBack, onClick: () => actions.browserCommand(tabId, 'back') }, h(BackIcon)),
       h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Forward'), title: t('Forward'), disabled: !page.canGoForward, onClick: () => actions.browserCommand(tabId, 'forward') }, h(ForwardIcon)),
@@ -560,6 +645,20 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
             }
           },
         })),
+      h('button', {
+        type: 'button', className: 'bt-icon-btn', 'aria-label': t('Open in system browser'), title: t('Open in system browser'),
+        disabled: !/^https?:\/\//i.test(pageUrl),
+        onClick: () => {
+          if (!/^https?:\/\//i.test(pageUrl)) return
+          if (typeof actions.openExternalUrl === 'function') {
+            void Promise.resolve(actions.openExternalUrl(pageUrl)).catch(error => actions.reportError?.(error, 'browser'))
+          } else if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+            void Promise.resolve(window.dsBotApp.openExternal(pageUrl)).catch(error => actions.reportError?.(error, 'browser'))
+          } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(pageUrl, '_blank', 'noopener,noreferrer')
+          }
+        },
+      }, h(OpenExternalIcon)),
       h('button', {
         type: 'button', className: 'bt-icon-btn', 'aria-label': t('New browser tab'), title: t('New browser tab'),
         onClick: () => actions.browserNewTab(browserId),
@@ -621,9 +720,15 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
                 : h('span', { className: 'bt-browser-empty-icon', 'aria-hidden': true }, h(GlobeIcon)),
               h('div', { className: 'bt-browser-empty-title' }, bot ? t("{name}'s browser", { name: bot.name }) : t('Browser')),
               h('div', { className: 'bt-browser-empty-text' }, bot
-                ? t('Open a page here and {name} can read it with you. Logins and cookies stay with {name}; other Bots never see them.', { name: bot.name })
+                ? (paneMode.isExternal
+                  ? t('{plugin} runs in an external window, so {name} does not use pages opened here. Switch to a built-in browser plugin to browse in this sidebar.', { plugin: paneMode.activeLabel, name: bot.name })
+                  : t('Open a page here and {name} can read it with you. Logins and cookies stay with {name}; other Bots never see them.', { name: bot.name }))
                 : t('Open a page beside your session. Enter an address above to get started.')),
-              bot && imports ? h('button', { type: 'button', className: 'bt-browser-retry', onClick: openImport }, t('Import cookies')) : null)
+              bot && paneMode.isExternal
+                ? (actions.openSettings
+                    ? h('button', { type: 'button', className: 'bt-browser-retry', onClick: () => actions.openSettings('plugins', 'browser') }, t('Switch browser plugin'))
+                    : null)
+                : (bot && imports ? h('button', { type: 'button', className: 'bt-browser-retry', onClick: openImport }, t('Import cookies')) : null))
           : null))
 }
 
@@ -634,7 +739,7 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
  * `id` is the Session id the panel follows and `side` the open chat's id. Without the
  * Desktop bridge the browser view never shows; side chats need no bridge.
  */
-export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace }) {
+export function BotPanel({ pane, leaving, covered, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace }) {
   const bot = roster.byId[pane.id]
   const roomSubject = roster.roomsById?.[pane.id]
   const subjectId = bot?.id ?? roomSubject?.id ?? pane.id
@@ -646,20 +751,18 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSes
   const canBrowse = Boolean(browserOwner && roster.browser === true && actions.browserShow)
   const sideChats = bot ? sideChatsOf(roster, bot.id) : []
   const sideChat = sideChats.find(chat => chat?.id === pane.side)
-  const taskBot = pane.task?.botId ? roster.byId?.[pane.task.botId] : undefined
-  const taskEntry = taskBot && pane.task?.taskId ? (taskBot.tasks ?? []).find(item => item?.id === pane.task.taskId) : undefined
   const view = pane.view === 'browser' && canBrowse ? 'browser'
     : pane.view === 'side' && sideChat !== undefined ? 'side'
-      : pane.view === 'task' && taskEntry !== undefined ? 'task'
-        : pane.view === 'workspace' && (hasWs || leaving) ? 'workspace'
-          : hasSubjectDetails ? 'details'
-            : hasWs ? 'workspace'
-              : 'details'
+      : pane.view === 'workspace' && (hasWs || leaving) ? 'workspace'
+        : hasSubjectDetails ? 'details'
+          : hasWs ? 'workspace'
+            : 'details'
   const tabState = useBrowserTabs(map => (browserOwner ? (map[browserOwner] ?? EMPTY_TABS) : EMPTY_TABS))
   const active = tabState.active
   const page = useBrowserPages(pages => (active ? pages[active] : null) ?? EMPTY_PAGE)
   const hold = useBrowserHolds?.(map => bot ? map[bot.id] ?? null : null) ?? null
   const root = useRef(null)
+  useInert(root, covered)
   // The Bot's mark flying between the drawer and the strip, and the note a switch leaves
   // for the commit that follows it (what to fly, from where).
   const [flight] = useState(() => createFlight({ shape: SPRING_SHAPE }))
@@ -738,8 +841,8 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSes
     if (pane.view === 'side' && sideChat === undefined) actions.setPanelView('details')
   }, [pane.view, sideChat])
   useEffect(() => {
-    if (pane.view === 'task' && taskEntry === undefined) actions.closeTask?.()
-  }, [pane.view, taskEntry])
+    if (pane.view === 'task') actions.closeTask?.()
+  }, [pane.view])
   // In standalone desktop mode, close the panel if subject details, workspace tabs, and
   // browser tabs are all gone, or fold workspace back to details/browser when workspace tabs clear.
   useEffect(() => {
@@ -889,16 +992,15 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSes
     for (const name of ends) grip.addEventListener(name, onEnd)
   }
 
-  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, taskEntry !== undefined, wsTabs.length)
+  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, wsTabs.length)
     || (workspace !== undefined && (!hasSubjectDetails || (leaving && (pane.view === 'workspace' || pane.view === 'browser'))))
   return h('aside', {
     ref: root, className: 'bt-panel', 'data-view': view,
     'aria-label': view === 'browser' ? (bot ? t("{name}'s browser", { name: bot.name }) : t('Browser'))
       : view === 'side' ? t('Side chat')
-        : view === 'task' && taskEntry ? taskEntry.title
-          : view === 'workspace' ? (activeWsTab?.label || t('Workspace'))
-            : t('Conversation details'),
-    'data-leaving': leaving || undefined, 'aria-hidden': leaving || undefined, 'data-settling': settling || undefined,
+        : view === 'workspace' ? (activeWsTab?.label || t('Workspace'))
+          : t('Conversation details'),
+    'data-leaving': leaving || undefined, 'aria-hidden': leaving || covered || undefined, 'data-settling': settling || undefined,
     'data-instant': instant || undefined, 'data-dragging': dragging || undefined, 'data-overlay': overlay || undefined, style: { '--bt-panel-w': `${panelWidth}px` },
     onAnimationEnd: (event) => { if (event.target === event.currentTarget) setLanded(true) },
   },
@@ -907,7 +1009,7 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSes
     // pages underneath (the chat, the guest) see no pointer.
     dragging ? createPortal(h('div', { className: 'bt-drag-shield', 'aria-hidden': true }), document.body) : null,
     hasStrip ? h(PanelStrip, {
-      bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side, task: taskEntry,
+      bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side, task: undefined,
       workspace, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
       canBrowse, reading, onView: switchView, actions: panelActions, useBrowserPages,
     }) : null,
@@ -918,25 +1020,23 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, useSes
     view === 'workspace'
       ? (!hasWs ? h('div', { key: 'workspace-empty', className: 'bt-panel-view bt-panel-workspace' }) : null)
       : view === 'browser' && browserOwner
-        ? h(BrowserView, { key: `browser:${active}`, bot, ownerId: browserOwner, tabId: active, leaving, landed: landed && !settling, actions, useBrowserPages, hold })
+        ? h(BrowserView, { key: `browser:${active}`, bot, ownerId: browserOwner, tabId: active, leaving, landed: landed && !settling, actions, useBrowserPages, hold, browserSlot: roster.plugins?.slots?.browser })
         : view === 'side' && sideChat
           ? h('div', { key: `side:${sideChat.id}`, className: 'bt-panel-view' }, h(SideChatView, { subject: pane.id, chat: sideChat, roster, actions: panelActions }))
-          : view === 'task' && taskEntry && taskBot
-            ? h('div', { key: `task:${taskEntry.id}`, className: 'bt-panel-view' }, h(TaskReaderView, { bot: taskBot, task: taskEntry, actions: panelActions }))
-            : (hasSubjectDetails || workspace === undefined)
-              ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
-                  h(DetailsDrawer, {
-                    sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
-                    roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
-                  }))
-              : null)
+          : (hasSubjectDetails || workspace === undefined)
+            ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
+                h(DetailsDrawer, {
+                  sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
+                  roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
+                }))
+            : null)
 }
 
 export const BROWSER_CSS = `
 .bt-panel{--bt-panel-view-fade:${SPRING_SHAPE.duration}ms}
-.bt-ptabs{position:relative;display:flex;align-items:center;height:44px;flex:none;border-bottom:.5px solid var(--bt-line);padding:0 6px;gap:0;animation:bt-strip-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
+.bt-ptabs{position:relative;display:flex;align-items:center;height:52px;box-sizing:border-box;flex:none;border-bottom:.5px solid var(--bt-line);padding:0 8px;gap:2px;animation:bt-strip-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 @keyframes bt-strip-in{from{height:0;opacity:0}}
-.bt-ptabs-in{position:relative;display:flex;align-items:center;gap:2px;flex:0 1 auto;min-width:0;height:100%;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding:4px 2px 4px 0;scroll-padding-left:48px}
+.bt-ptabs-in{position:relative;display:flex;align-items:center;gap:2px;flex:0 1 auto;min-width:0;height:100%;box-sizing:border-box;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding:10px 2px 10px 0;scroll-padding-left:48px}
 .bt-ptabs-in[data-overflow-right]{mask-image:linear-gradient(to right,#000,#000 calc(100% - 14px),transparent)}
 .bt-ptabs-in>.bt-ptab-bot{position:sticky;left:0;z-index:2;background:var(--bt-main);box-shadow:-4px 0 0 6px var(--bt-main),6px 0 8px -2px var(--bt-main)}
 .bt-ptabs-in>.bt-ptab-bot[aria-selected=true]{background:color-mix(in srgb,var(--bt-ink) 6%,var(--bt-main));box-shadow:-4px 0 0 6px var(--bt-main),6px 0 8px -2px var(--bt-main)}
@@ -964,7 +1064,7 @@ export const BROWSER_CSS = `
 .bt-ptab-new:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-ptab-new:active{transform:scale(.94)}
 .bt-ptab-new svg{width:15px;height:15px}
-.bt-ptab-ind{position:absolute;top:4px;bottom:4px;border-radius:8px;background:var(--bt-hover);opacity:0;pointer-events:none;z-index:0;transition:opacity .15s ease}
+.bt-ptab-ind{position:absolute;top:50%;height:var(--bt-ptab-h,32px);transform:translateY(-50%);border-radius:8px;background:var(--bt-hover);opacity:0;pointer-events:none;z-index:0;transition:opacity .15s ease}
 .bt-ptab-close{flex:none;margin-left:auto}
 .bt-panel-ghost{position:absolute;right:0;overflow:hidden;pointer-events:none;z-index:2}
 .bt-panel-ghost>.bt-panel-view{position:absolute;inset:0}
@@ -981,9 +1081,12 @@ export const BROWSER_CSS = `
 .bt-panel-browser{position:relative}
 .bt-browser-bar{position:relative;display:flex;align-items:center;gap:2px;height:52px;padding:0 10px 0 12px;flex:none;border-bottom:.5px solid var(--bt-line)}
 .bt-browser-takeover{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;background:var(--bt-hover);border-bottom:.5px solid var(--bt-line);font-size:12px;color:var(--bt-ink-2)}
+.bt-browser-takeover>span{min-width:0;overflow-wrap:anywhere}
 .bt-browser-takeover[data-held]{background:var(--bt-active)}
-.bt-browser-takeover-actions{display:flex;gap:6px}
-.bt-browser-takeover button{border:1px solid var(--bt-line-2);border-radius:8px;padding:5px 9px;background:var(--bt-main);color:var(--bt-ink);font:inherit;cursor:pointer}
+.bt-browser-takeover-actions{display:flex;gap:6px;flex:none}
+.bt-browser-takeover button{flex:none;white-space:nowrap;min-height:28px;border:1px solid var(--bt-line-2);border-radius:8px;padding:4px 10px;background:var(--bt-main);color:var(--bt-ink);font:inherit;cursor:pointer;transition:background-color .12s ease}
+.bt-browser-takeover button:hover{background:var(--bt-hover)}
+.bt-browser-takeover button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-browser-bar .bt-icon-btn:disabled{opacity:.35;cursor:default;background:none}
 .bt-browser-address{flex:1;min-width:0;display:flex;align-items:center;gap:6px;height:32px;margin:0 4px;padding:0 12px;border-radius:999px;background:var(--bt-hover);border:.5px solid transparent;transition:background-color .12s ease,border-color .12s ease,box-shadow .12s ease}
 .bt-browser-address:hover{background:var(--bt-active)}
@@ -1168,7 +1271,7 @@ export const BROWSER_CSS = `
 /* Touch: the hidden-but-tappable tab and card close buttons stay visible at a
    finger-sized target instead. */
 @media (hover:none){
-  .bt-ptabs{height:52px}
+  .bt-ptabs{height:52px;--bt-ptab-h:44px}
   .bt-ptab-wrap,.bt-ptab{height:44px}
   .bt-ptab-x,.bt-bcard-x{opacity:1;pointer-events:auto;width:44px;height:44px}
   .bt-ptab-close{width:44px;height:44px}

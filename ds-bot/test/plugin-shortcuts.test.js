@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildPluginShortcutCommands, registerPluginShortcuts } from '../src/client/plugin-shortcuts.js'
+import { pluginShortcutDefaults, shortcutsForHost } from '../src/client/shortcuts-model.js'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
 
@@ -224,6 +225,15 @@ const DSH_BUILTIN_COMMANDS = [
       'desktop:windows': { code: 'KeyR', modifiers: ['primary'] },
       'desktop:linux': { code: 'KeyR', modifiers: ['primary'] },
       'web:windows': { code: 'KeyR', modifiers: ['primary', 'alt'] },
+    },
+  },
+  // Official DSH Desktop reserves Mod+Shift+B for its built-in browser panel shortcut (#2876).
+  {
+    id: 'botharness.panel.browser',
+    defaults: {
+      'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+      'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+      'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'shift'] },
     },
   },
 ]
@@ -465,9 +475,9 @@ test('real DSH ShortcutRegistry dispatches ds-bot commands without modals and bl
       assert.equal(blockedModal.status, 'blocked')
       assert.equal(blockedModal.reason, 'modal')
 
-      // Open browser: desktop Mod+Shift+B, web Mod+Alt+Shift+B.
+      // Open browser: Mod+Alt+Shift+B across both desktop and web plugin profiles (#2876).
       const hitBrowser = service.registry.dispatch(
-        gesture('KeyB', runtime === 'web' ? { alt: true, shift: true } : { shift: true }),
+        gesture('KeyB', { alt: true, shift: true }),
         { region: 'page', modal: null, target: null },
         () => {},
       )
@@ -552,4 +562,15 @@ test('registerPluginShortcuts reports registration errors visibly instead of swa
   registerPluginShortcuts(reporting, { ...deps, onError: (id, err) => seen.push([id, err.message]) })
   assert.deepEqual(seen, [['ds-bot.open-browser', 'boom: conflict']])
   assert.equal(registered.length, 12)
+})
+
+test('plugin shortcut commands derive 1-to-1 from the unified shortcutsForHost("plugin") table', () => {
+  const { deps } = makeDeps()
+  const unified = shortcutsForHost('plugin')
+  const built = buildPluginShortcutCommands(deps)
+  assert.deepEqual(built.map(cmd => cmd.id), unified.map(def => def.plugin.id))
+  for (let i = 0; i < unified.length; i += 1) {
+    assert.deepEqual(built[i].defaults, pluginShortcutDefaults(unified[i]))
+    assert.deepEqual(built[i].aliases, unified[i].plugin.aliases)
+  }
 })

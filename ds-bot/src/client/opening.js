@@ -69,31 +69,7 @@ export function bindOpeningWait(ui, { waitMs = OPENING_WAIT_MS, schedule = setTi
 
 // The Bot or group chat to show while its Session lands; null once the main view holds
 // it, or when nothing is waiting.
-export function openingModel({ pending, current, roster }) {
-  if (!pending || pending.target === undefined) return null
-  if (current === pending.target) return null
-  const bot = roster?.byId?.[pending.id]
-  const room = roster?.roomsById?.[pending.id]
-  // Moving to a fresh part of the same Bot or group chat is already showing that
-  // conversation, so keep it visible until the fresh part lands instead of flashing
-  // a full-screen cover over it. If the earlier part is archived first (`current`
-  // clears), or if the wait failed, the cover steps in so the failure and recovery
-  // button are never hidden behind an earlier segment.
-  if (pending.failed !== true && current !== null && current !== undefined) {
-    if (bot !== undefined && roster?.byId?.[current]?.id === bot.id) return null
-    if (room !== undefined && roster?.roomsById?.[current]?.id === room.id) return null
-  }
-  return {
-    id: pending.id,
-    target: pending.target,
-    name: bot?.name ?? room?.name ?? pending.name ?? '',
-    bot,
-    group: room !== undefined,
-    slow: pending.slow === true,
-    failed: pending.failed === true,
-    reason: pending.failed === true ? (pending.reason ?? 'missing') : undefined,
-  }
-}
+export { openingModel } from './opening-model.js'
 
 // A failed wait keeps the cover for the same Bot, explains whether the Session is gone
 // or still unavailable, and lets the user retry or start a new one; a group chat gets
@@ -135,7 +111,7 @@ export function OpeningCover({ model, column, onNewSession, onRetry, actions }) 
 }
 
 export const OPENING_CSS = `
-.bt-opening{position:fixed;top:var(--dsh-frame-chrome-top,0px);right:0;bottom:0;z-index:30;display:grid;place-items:center;background:var(--bt-main);color:var(--bt-ink);font-family:var(--bt-font);animation:bt-opening-in .12s ease-out}
+.bt-opening{position:fixed;top:var(--bt-chrome-top,0px);right:0;bottom:0;z-index:30;display:grid;place-items:center;background:var(--bt-main);color:var(--bt-ink);font-family:var(--bt-font);animation:bt-opening-in .12s ease-out}
 .bt-opening-card{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:60vw;min-width:0}
 .bt-opening-mark{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;color:var(--bt-ink-3)}
 .bt-opening-name{font-size:15px;font-weight:600;line-height:20px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

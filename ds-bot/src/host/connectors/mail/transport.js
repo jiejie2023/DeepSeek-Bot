@@ -19,6 +19,8 @@ export const imapOptions = (account, deps = {}) => ({
 export async function connectImap(account, deps = {}) {
   const { ImapFlow } = deps.modules ?? await import('imapflow')
   const nodemailer = deps.modules?.nodemailer ?? await import('nodemailer')
+  const { signal } = deps
+  signal?.throwIfAborted()
   const imap = new ImapFlow(imapOptions(account, deps))
   let gone = false
   let smtp
@@ -62,15 +64,20 @@ export async function connectImap(account, deps = {}) {
     },
   })
   smtp.on('error', retire)
+  signal?.addEventListener('abort', retire, { once: true })
   try {
     await Promise.all([
       imap.connect().then(() => { if (gone) imap.close() }),
       smtp.verify().then(() => { if (gone) smtp.close() }),
     ])
+    signal?.throwIfAborted()
     if (gone) throw new Error('The mail connection closed during verification')
   } catch (error) {
     retire()
+    signal?.throwIfAborted()
     throw error
+  } finally {
+    signal?.removeEventListener('abort', retire)
   }
 
   const folders = async () => {
@@ -110,7 +117,7 @@ export async function connectImap(account, deps = {}) {
       to: parsed.to?.text ?? '',
       cc: parsed.cc?.text ?? '',
       date: parsed.date?.toISOString?.() ?? '',
-      text: parsed.text ?? '',
+      text: messageText(parsed.text ?? '', parsed.html),
       references: Array.isArray(parsed.references) ? parsed.references : (parsed.references ? [parsed.references] : []),
       attachments: (parsed.attachments ?? []).map((a, i) => ({ filename: a.filename ?? `attachment-${i + 1}`, size: a.size ?? 0, partId: a.partId })),
       _inReplyTo: parsed.inReplyTo ?? message.envelope?.inReplyTo ?? '',
@@ -319,7 +326,7 @@ export function connectGmail(account, deps = {}) {
     return {
       uid: full.id, folder: 'gmail', messageId: header(headers, 'Message-ID'),
       subject: header(headers, 'Subject'), from: header(headers, 'From'), to: header(headers, 'To'), cc: header(headers, 'Cc'),
-      date: header(headers, 'Date'), text: body.text.trim() !== '' ? body.text : (body.html ? htmlToText(body.html) : body.text), attachments: body.attachments, threadId: full.threadId,
+      date: header(headers, 'Date'), text: messageText(body.text, body.html), attachments: body.attachments, threadId: full.threadId,
       references: [header(headers, 'References'), header(headers, 'In-Reply-To')].filter(Boolean),
     }
   }
@@ -406,6 +413,23 @@ function stripHtmlBlock(source, tag) {
   }
   return out
 }
+
+function stripHtmlTags(source) {
+  const parts = []
+  let pos = 0
+  while (pos < source.length) {
+    const start = source.indexOf('<', pos)
+    if (start === -1) break
+    const end = source.indexOf('>', start + 1)
+    if (end === -1) break
+    parts.push(source.slice(pos, start))
+    if (end === start + 1) parts.push('<>')
+    pos = end + 1
+  }
+  parts.push(source.slice(pos))
+  return parts.join('')
+}
+
 const decodeHtmlEntities = (text) => text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (full, hex, dec, name) => {
   if (hex !== undefined) {
     const n = parseInt(hex, 16)
@@ -417,16 +441,19 @@ const decodeHtmlEntities = (text) => text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-
   }
   return HTML_ENTITIES[name.toLowerCase()] ?? full
 })
-const htmlToText = (html) => decodeHtmlEntities(
-  stripHtmlBlock(stripHtmlBlock(String(html ?? ''), 'style'), 'script')
+function htmlToText(html) {
+  const body = stripHtmlBlock(stripHtmlBlock(String(html ?? ''), 'style'), 'script')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:td|th)\s*>/gi, '\t')
     .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
-    .replace(/<[^>]+>/g, ''),
-)
-  .replace(/[ \t]+\n/g, '\n')
-  .replace(/\n{3,}/g, '\n\n')
-  .trim()
+  return decodeHtmlEntities(stripHtmlTags(body))
+    // Consume each whitespace run even when no newline follows it.
+    .replace(/[ \t]+(\n)?/g, (run, newline) => newline ?? run)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+const messageText = (text, html) => text.trim() === '' && html ? htmlToText(html) : text
 
 const gmailRaw = async (from, { to, cc, bcc, subject, text, attachments = [], inReplyTo, references }) => {
   const MailComposer = (await import('nodemailer/lib/mail-composer')).default

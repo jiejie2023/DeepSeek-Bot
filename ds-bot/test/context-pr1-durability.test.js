@@ -71,7 +71,7 @@ async function bootRealDshBot(t, {
     }
     async *stream(req) {
       const sys = req.system ?? ''
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const lastText = (req.messages?.at(-1)?.content ?? []).map(b => b.text ?? '').join('\n')
         const isSteward = sys.includes('context steward')
         const isNote = !isSteward && /handoff note/i.test(lastText)
@@ -253,12 +253,12 @@ test('B2: mid-turn pruning prunes older oversized tool results first and leaves 
   const { rt, agent, calls, runTurn } = await bootRealDshBot(t, {
     contextWindow: 50_000,
     defaultMaxTokens: 4_000,
-    checkRatio: 0.7, // usable=46k, check=32.2k, hard=43.7k
+    checkRatio: 0.8, // usable=46k, check=36.8k, hard=43.7k
     withPruner: true,
     toolExecute: async ({ path }) => (path === 'old.log' ? oldHugeOutput : freshOutput),
     onTurn: (step) => {
       if (step === 1) return { toolCall: { id: 'tc-old', name: 'inspect_file', args: { path: 'old.log' } }, usage: { inputTokens: 2_000, outputTokens: 100 } }
-      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 28_000, outputTokens: 100 } } // below check=32.2k
+      if (step === 2) return { text: 'Checked old.log', usage: { inputTokens: 28_000, outputTokens: 100 } } // below check=36.8k
       if (step === 3) return { toolCall: { id: 'tc-fresh', name: 'inspect_file', args: { path: 'fresh.log' } }, usage: { inputTokens: 44_500, outputTokens: 100 } }
       return { text: 'USED_FRESH_LOG_INTACT', usage: { inputTokens: 20_000, outputTokens: 100 } }
     },
@@ -796,9 +796,8 @@ test('startup resend logged on successor before handOnHeld does not duplicate th
   const stableTransferId = heldOriginal.source?.transferId
   assert.ok(typeof stableTransferId === 'string' && stableTransferId.length > 0, 'rt.deliver stamps a stable transferId')
 
-  const persisted = host.rt.coordination.loadInitialState()
-  const journalEntry = persisted.queued?.b?.find(item => item.args?.exchangeId === 'ex-dup-restart')
-  assert.equal(journalEntry?.args?.transferId, stableTransferId, 'coordination store persists the exact same transferId')
+  const journalEntry = (host.rt.unreadOf?.('b') ?? []).find(item => item?.exchangeId === 'ex-dup-restart')
+  assert.equal(journalEntry?.transferId, stableTransferId, 'pending delivery journal preserves the exact same transferId')
 
   // 2) Simulate crash after saving pointer flip (b -> b-next) before moving b's inbox,
   // and startup resend delivering the journal entry to b-next (new message id, same transferId)
@@ -810,8 +809,19 @@ test('startup resend logged on successor before handOnHeld does not duplicate th
   await host.rt.save()
 
   const nextAgent = host.agentOf('b-next')
-  // Simulate startup resendQueued calling deliver with the journaled args on the new part.
-  await host.rt.deliver({ ...journalEntry.args, sessionId: 'b-next', steer: false, resent: true })
+  // Simulate startup resend calling deliver with the journaled transferId on the new part.
+  await host.rt.deliver({
+    fromId: 'b',
+    fromName: 'Kai',
+    toId: 'b',
+    sessionId: 'b-next',
+    role: 'request',
+    exchangeId: 'ex-dup-restart',
+    transferId: journalEntry.transferId,
+    text: 'Append one line to audit.log',
+    steer: false,
+    resent: true,
+  })
   const resentMsg = nextAgent.inbox.nextTurn.find(m => m?.source?.exchangeId === 'ex-dup-restart')
   assert.ok(resentMsg, 'startup resend reached new part inbox')
   assert.equal(resentMsg.source?.transferId, stableTransferId, 'startup resend carries the same stable transferId')
@@ -840,14 +850,14 @@ test('startup resend logged on successor before handOnHeld does not duplicate th
 })
 
 test('retrying a failed forward flush deduplicates admitted transferId while keeping separate follow-up delegations intact', async (t) => {
-  let failForwardFlush = false
+  // s1's flush is down from before the switching marker exists until the retry: on a slow
+  // runner the startup pass (RESUME_DELAY_MS) and the retry timer call heldBack() alongside
+  // the test, and none of them may get a forward through early.
+  let s1FlushDown = false
   const host = makeSwitchFixture({
     fail: {
       onFlush: (session) => {
-        if (failForwardFlush && session.id === 's1') {
-          failForwardFlush = false
-          throw new Error('transient forward flush failure')
-        }
+        if (s1FlushDown && session.id === 's1') throw new Error('transient forward flush failure')
       },
     },
   })
@@ -867,6 +877,7 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
 
   // Simulate pointer flip b -> s1 and a forward that queues on s1 before its flush fails,
   // leaving the original in b.inbox and state.switching.b pending for retry.
+  s1FlushDown = true
   const bot = host.rt.state.bots.b
   bot.sessionId = 's1'
   bot.segments = [{ sessionId: 'b', endedAt: Date.now() - 1_000 }]
@@ -874,15 +885,14 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   host.rt.state.switching = { b: { botId: 'b' } }
   await host.rt.save()
 
-  failForwardFlush = true
   await host.rt.heldBack()
   const s1Agent = host.agentOf('s1')
   assert.equal(s1Agent.inbox.nextTurn.length, 1, 's1 received forwarded copy before flush failed')
   assert.equal(bAgent.inbox.nextTurn.length, 1, 'old part retained original after flush failure')
   assert.ok(host.rt.state.switching.b !== undefined, 'switching marker kept for retry')
 
-  // Before retry runs, Chief delegates "check invoice B" separately and s1 claims/logs invoice A.
-  await delegateTool.execute({ to: 'Writer', goal: 'check invoice B', when: 'queue' }, { agent: { id: 'a' } })
+  // Before retry runs, Chief queues a separate assignment for Writer and s1 claims invoice A.
+  await delegateTool.execute({ to: 'Writer', goal: 'check invoice B', deliver_to: 'user', when: 'queue' }, { agent: { id: 'a' } })
   const forwardedA = s1Agent.inbox.nextTurn.find(m => m.source?.transferId === origTransferId)
   assert.ok(forwardedA, 's1 has forwarded invoice A with matching transferId')
   s1Agent.inbox.remove(forwardedA.id)
@@ -891,12 +901,19 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   ]
   const followupsBefore = s1Agent.calls.filter(([kind]) => kind === 'followup').length
 
+  s1FlushDown = false
   await host.rt.heldBack()
 
   assert.equal(s1Agent.calls.filter(([kind]) => kind === 'followup').length, followupsBefore, 'heldBack retry must not re-queue already-admitted invoice A')
-  assert.equal(s1Agent.inbox.nextTurn.some(m => (m.content?.[0]?.text ?? '').includes('check invoice B')), true, 'separate invoice B assignment stays queued on s1')
   assert.equal(bAgent.inbox.nextTurn.length, 0, 'old part inbox cleared after retry')
   assert.equal(host.rt.state.switching.b, undefined, 'switching marker cleared after retry')
+  // A was already admitted before flush failed. B waits for its turn on s1.
+  const invoiceB = () => s1Agent.inbox.nextTurn.filter(m => m.content?.[0]?.text?.includes('check invoice B'))
+  assert.equal(invoiceB().length, 0)
+  host.rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 's1', turn: 1, source: forwardedA.source })
+  host.rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 's1', turn: 1, info: forwardedA.source, text: 'Invoice A checked' })
+  await host.rt.kickScheduler()
+  assert.equal(invoiceB().length, 1, 'the separate assignment reaches s1 once A finishes')
 })
 
 test('three-part recovery delivers the newest payload for a shared transferId once and never overwrites it with an older retained original', async (t) => {
@@ -1506,7 +1523,7 @@ test('real DSH JSONL persistence flushes buffered handoff out of drainPaused on 
       }
     }
     async *stream(req) {
-      const text = req.purpose === 'compaction'
+      const text = ['compaction', 'handoff', 'steward'].includes(req.purpose)
         ? (req.system?.includes('context steward')
           ? JSON.stringify({ action: 'switch', reason: 'move on' })
           : validNote('jsonl-handoff-marker'))
@@ -1690,7 +1707,7 @@ test('real DSH agent-loop paused after inbox.claim() keeps handoffPending set un
       }
     }
     async *stream(req) {
-      const text = req.purpose === 'compaction'
+      const text = ['compaction', 'handoff', 'steward'].includes(req.purpose)
         ? (req.system?.includes('context steward')
           ? JSON.stringify({ action: 'switch', reason: 'move on' })
           : validNote('claim-window-marker'))
