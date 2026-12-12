@@ -1575,7 +1575,6 @@ export function TeamSidebar(props) {
         h(AccountLauncher, { seat: false, roster, actions }),
         pluginsTrigger,
         props.renderFooterActions?.(wideContent))
-        props.renderFooterActions?.(wideContent))
   const hasSections = sections.length > 0
   const ungroupedPinnedCount = useMemo(
     () => ungrouped.filter(entry => entry.item.pinned === true && !entry.item.hidden).length,
