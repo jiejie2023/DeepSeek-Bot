@@ -86,14 +86,21 @@ export function install(rt) {
   const folderAt = (base, input) => realpath(resolve(base, input)).catch(() => undefined)
   // Where a Session works: the folder DSH has for it, else the one DS Bot made it for.
   const sessionFolder = (session) => {
-    const reported = session?.header === undefined ? undefined : ctx.get?.('workingDirectory')?.get?.(session) ?? session.header.cwd
+    // A local Agent runs its CLI in the folder DS Bot gives it. DSH creates that Session with the
+    // team folder, so the cwd it reports would outrank the Bot's own or the group's folder. An
+    // archived segment is the exception: its cwd is where it really ran, and its files stay there.
+    const archived = rt.pastOwners?.has?.(session?.id) === true
+    const reported = session?.header === undefined || (!archived && rt.isLocalAgentSession?.(session?.id) === true)
+      ? undefined
+      : ctx.get?.('workingDirectory')?.get?.(session) ?? session.header.cwd
     if (reported !== undefined) return reported
     const id = session?.id
     const room = rt.roomOf(id)
     if (room !== undefined) return workDirOf({ roomId: room.id }) ?? teamFolder()
     const taskEntry = rt.taskBySession?.(id)?.task
     if (taskEntry?.workDir !== undefined) return taskEntry.workDir ?? teamFolder()
-    return workDirOf({ botId: rt.selfOf?.(id), roomId: rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId }) ?? teamFolder()
+    // An archived group segment is out of `groupOwners`; its room is the one it ran in.
+    return workDirOf({ botId: rt.selfOf?.(id), roomId: rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId ?? rt.pastOwners?.get(id)?.roomId }) ?? teamFolder()
   }
   // The desktop app runs its own DSH and names the user's, which Bots must not write either.
   const dataRoots = () => [rt.dshHome, rt.home, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
@@ -203,6 +210,11 @@ export function install(rt) {
     return [{ preset: undefined }, ...sessions.map(sessionId => ({ sessionId }))]
   }
 
+  // "In the settings" left users hunting for the entry that allows a folder, so the refusal
+  // names it: a Bot's own Working folder menu and the team-wide one both end in Browse
+  // folders…, the two places a folder outside the team workspace is allowed by hand (#1384).
+  const FOLDER_SETTINGS_HINT = 'The user can allow it in Settings → Team → Bots → the Bot → Working folder → Browse folders…, or for the whole team in Settings → General → Team workspace.'
+
   // A folder outside the team workspace widens where a bounded Session may write, so a
   // bounded caller that sets one for Sessions bounded by their folder asks the user first.
   // Both existing Sessions and the presets their fresh parts inherit count; a caller on
@@ -251,7 +263,7 @@ export function install(rt) {
     // With no policy service a Session's bounds cannot be checked, so a folder outside
     // the workspace asks like a bounded one would; when nobody can be asked it throws.
     const approval = ctx.get?.('approval')
-    if (approval === undefined || agent?.session === undefined) throw new Error(`Working in ${path} needs the user's approval, and there is no way to ask for it here, so nothing changed. The user can make this change in the settings.`)
+    if (approval === undefined || agent?.session === undefined) throw new Error(`Working in ${path} needs the user's approval, and there is no way to ask for it here, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
     const outcome = await (rt.requestActionApproval ?? (request => approval.request(request)))({
       agent,
       toolName: exec.name,
@@ -262,9 +274,9 @@ export function install(rt) {
     }, { kind: 'folder', path, sessions, who, arguments: exec.arguments, persistent: true })
     if (outcome === 'allowed-once') return
     // An approval policy that never asks answers 'rejected' as well.
-    throw new Error(outcome === 'rejected' ? `Working in ${path} was not allowed, so nothing changed. The user can make this change in the settings.`
+    throw new Error(outcome === 'rejected' ? `Working in ${path} was not allowed, so nothing changed. ${FOLDER_SETTINGS_HINT}`
       : outcome === 'cancelled' ? 'The approval was cancelled, so nothing changed.'
-        : `Working in ${path} needs the user's approval, and no one could answer, so nothing changed. The user can make this change in the settings.`)
+        : `Working in ${path} needs the user's approval, and no one could answer, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
   }
 
   const picker = () => {

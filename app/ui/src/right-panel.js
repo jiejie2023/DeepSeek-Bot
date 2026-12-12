@@ -3,12 +3,15 @@
 // Terminal, and `sidebar.right.pane.tab` plugin slot support.
 import { createElement as h, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { call } from '../../../ds-bot/src/client/api.js'
+import { call, callKeepalive } from '../../../ds-bot/src/client/api.js'
 import { fileSizeText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, SearchIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
+import { CanvasIcon, ReaderIcon } from '../../../ds-bot/src/client/side-app-icons.js'
+import { fileAppForPath } from '../../../ds-bot/src/client/side-apps.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { ChangesReview } from './changes-review.js'
 import { FilePreview, OpenInAppMenu } from './file-preview.js'
 import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotErrorBoundary, useSlotEntries } from './slots.js'
@@ -135,6 +138,7 @@ function resolvePluginTabs(pluginEntries) {
       label: typeof entry.meta?.label === 'function' ? entry.meta.label() : (entry.meta?.label ?? entry.id),
       icon: entry.meta?.icon ?? FileIcon,
       component: entry.component,
+      teamOnly: entry.meta?.teamOnly === true,
       closable: true,
     }))
 }
@@ -457,7 +461,9 @@ export function normalizeRevealPath(raw, rootPath) {
   return collapsed === null ? { status: 'outside', raw: p } : { status: 'ok', path: collapsed }
 }
 
-function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onMentionFile = null, onCopyPath, onCopyRelativePath, onClose }) {
+const sideAppIconOf = app => (typeof app?.icon === 'function' ? app.icon : app?.id === 'canvas' ? CanvasIcon : app?.id === 'reader' ? ReaderIcon : FileIcon)
+
+function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onOpenInSideApp = null, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onMentionFile = null, onCopyPath, onCopyRelativePath, onClose }) {
   const open = Boolean(menu)
   const [shown, leaving] = useLinger(open, 120)
   const lastMenuRef = useRef(menu)
@@ -537,6 +543,11 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
     ? [{ key: 'mention', icon: MentionFileIcon, label: t('Mention in chat'), onClick: run(() => onMentionFile(entry.path)) }]
     : []
 
+  const sideApp = !isDir && typeof onOpenInSideApp === 'function' ? fileAppForPath(entry.path) : undefined
+  const sideAppItem = sideApp
+    ? [{ key: `side-app:${sideApp.id}`, icon: sideAppIconOf(sideApp), label: t('Open in {app}', { app: sideApp.title ?? sideApp.id }), onClick: run(() => onOpenInSideApp(sideApp.id, entry.path, activeMenu.root)) }]
+    : []
+
   const items = isDir
     ? [
         isSearchMode && onOpenSearchDir
@@ -551,6 +562,7 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
       ]
     : [
         { key: 'open', icon: FileIcon, label: t('Open'), onClick: run(() => onOpen(entry.path)) },
+        ...sideAppItem,
         ...mentionItem,
         { key: 'reveal', icon: FolderIcon, label: t('Show in folder'), onClick: run(() => onReveal(entry.path, activeMenu.root)) },
         { key: 'open-app', icon: OpenExternalIcon, label: t('Open in default app'), onClick: run(() => onOpenDefault(entry.path, activeMenu.root)) },
@@ -693,7 +705,7 @@ function WorkspaceRootMenu({ open, anchorRef, roots, activeRoot, onSelect, onClo
   return target ? createPortal(node, target) : node
 }
 
-const AUTO_REFRESH_STORAGE_KEY = 'dsb.preview.autoRefresh'
+const AUTO_REFRESH_STORAGE_KEY = STORAGE.previewAutoRefresh
 
 function readSavedAutoRefresh() {
   try { return globalThis.localStorage?.getItem(AUTO_REFRESH_STORAGE_KEY) === '1' } catch { return false }
@@ -747,7 +759,7 @@ function searchIncompleteMessage(searchState) {
   return t('Results may be incomplete')
 }
 
-function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, refreshNonce = 0, onOpenFile, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
+function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, refreshNonce = 0, onOpenFile, onOpenInSideApp = null, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
   const [rootInfo, setRootInfo] = useState({ root: '', rootName: '', roots: [], missing: false, truncated: false, total: null })
   const [childrenByPath, setChildrenByPath] = useState({})
   const [truncatedDirs, setTruncatedDirs] = useState(() => new Map())
@@ -1185,16 +1197,8 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
 
     const onUnload = () => {
       const toClose = activeWatchId ?? watchIdRef.current
-      if (!toClose || typeof fetch !== 'function') return
-      try {
-        void fetch('api/bot', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ endpoint: 'workspace-unwatch', payload: { watchId: toClose } }),
-          keepalive: true,
-        })
-      } catch { /* unload best-effort */ }
+      if (!toClose) return
+      callKeepalive('workspace-unwatch', { watchId: toClose })
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('pagehide', onUnload)
@@ -1758,7 +1762,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         className: 'dsb-ft-gitignore-btn',
         'aria-pressed': respectGitignore,
         'aria-label': t('Use .gitignore'),
-        title: respectGitignore ? t('Respecting .gitignore (click to include ignored files)') : t('Including .gitignore files (click to hide)'),
+        title: respectGitignore ? t('Hiding ignored files — click to show') : t('Showing ignored files — click to hide'),
         onClick: () => setRespectGitignore(v => !v),
       }, '.gitignore'),
       isSearchingMode && searchState.searching
@@ -1804,6 +1808,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       openApps,
       defaultAppId: menuDefaultAppId,
       onOpen: openFileTarget,
+      onOpenInSideApp,
       onToggleDir: toggleDir,
       onOpenSearchDir: openSearchDir,
       onReveal: (path, root) => runOpenAction(path, 'reveal', root),
@@ -1819,15 +1824,31 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
 const EMPTY_ROSTER = {}
 const useNoRoster = selector => selector(EMPTY_ROSTER)
 
+function isBotOwnChat(roster, id) {
+  if (!roster || typeof id !== 'string' || id === '') return false
+  if (roster.roomsById?.[id]) return false
+  const bot = roster.byId?.[id]
+    ?? (roster.bots ?? []).find(entry => entry.id === id || entry.sessionId === id || (entry.parts ?? []).includes(id))
+  if (!bot) return false
+  if (Array.isArray(bot.tasks)) {
+    for (const task of bot.tasks) {
+      if (task?.sessionId === id || (Array.isArray(task?.parts) && task.parts.includes(id))) return false
+    }
+  }
+  return true
+}
+
 /**
  * Inner workspace body mounted inside unified `BotPanel`'s `.bt-panel-workspace` view.
  * Keeps `FileTree`, open `FilePreview` tabs, `WorkspaceTerminal`, and opened plugin tabs
  * mounted while their tabs stay open so expanded folders, preview state, live PTY sessions,
  * and plugin state survive switching across Details, Side chat, Browser, and workspace tabs.
  */
-export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0, closeActiveTerminalRef = null }) {
+export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, hasSubjectDetails = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0, closeActiveTerminalRef = null }) {
   const { actions, chat: feed } = team
-  const useRosterHook = typeof team?.useRoster === 'function' ? team.useRoster : useNoRoster
+  const useRosterHook = typeof team?.useRoster === 'function'
+    ? team.useRoster
+    : (typeof team?.hooks?.useRoster === 'function' ? team.hooks.useRoster : useNoRoster)
   const folderScopeKey = useRosterHook((roster) => {
     if (!roster || !sessionId) return ''
     const room = roster.roomsById?.[sessionId]
@@ -1847,6 +1868,8 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     if (bot) return JSON.stringify([bot.workDir ?? '', bot.extraDirs ?? []])
     return ''
   })
+  const rosterSnap = useRosterHook(roster => roster)
+  const isBotChat = isBotOwnChat(rosterSnap, sessionId)
   const [selectedRoot, setSelectedRoot] = useState('')
   const [workspaceRoots, setWorkspaceRoots] = useState([])
   const [fileStates, setFileStates] = useState({})
@@ -1899,19 +1922,54 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     return () => { alive = false }
   }, [sessionId, hasFiles, hasTerminal, folderScopeKey])
 
-  const pluginTabs = useMemo(() => resolvePluginTabs(pluginEntries), [pluginEntries])
+  const pluginTabs = useMemo(
+    () => resolvePluginTabs(pluginEntries).filter(plugin => !plugin.teamOnly || hasSubjectDetails),
+    [pluginEntries, hasSubjectDetails],
+  )
   const pluginById = useMemo(() => new Map(pluginTabs.map(tab => [tab.id, tab])), [pluginTabs])
   const rawTab = panel?.tab ?? openIds[0] ?? null
   const activePreview = previewEntries.find(entry => entry.id === rawTab) ?? null
-  const activeTab = isPreviewTabId(rawTab) && !activePreview
-    ? (hasFiles ? 'files' : openIds.find(id => !isPreviewTabId(id) || previewEntries.some(e => e.id === id)) ?? null)
-    : rawTab
+  const isEligibleTab = (id) => {
+    if (id === 'files') return hasFiles
+    if (id === 'changes') return hasChanges
+    if (id === 'terminal') return hasTerminal
+    if (isPreviewTabId(id)) return previewEntries.some(e => e.id === id)
+    if (typeof id === 'string' && id.startsWith('plugin:')) return pluginById.has(id)
+    return false
+  }
+  const activeTab = isEligibleTab(rawTab)
+    ? rawTab
+    : (isPreviewTabId(rawTab) && hasFiles
+      ? 'files'
+      : openIds.find(isEligibleTab) ?? null)
   const activePlugin = pluginById.get(activeTab) ?? null
   const selectedFilePath = activePreview?.path ?? panel?.file ?? null
 
   const openWorkspaceFile = useCallback((path) => {
     actions.openFile?.(path)
   }, [actions])
+  const openFileInSideApp = useCallback((appId, filePath, root, targetSessionId = sessionId) => {
+    if (!targetSessionId || typeof actions?.openSideApp !== 'function') return
+    void call('side-app-open', {
+      app: appId,
+      sessionId: targetSessionId,
+      path: filePath,
+      ...(typeof root === 'string' && root !== '' ? { root } : {}),
+    }).then((answer) => {
+      const file = answer?.file
+      if (!file) throw new Error('Could not open this file.')
+      return actions.openSideApp(targetSessionId, {
+        v: 1,
+        app: file.app,
+        sessionId: targetSessionId,
+        workspaceTag: file.workspaceTag,
+        displayPath: file.displayPath,
+      })
+    }).catch((failure) => {
+      actions?.reportError?.(failure, 'side-app-open')
+    })
+  }, [sessionId, actions])
+  const canOpenSideApp = isBotChat && typeof actions?.openSideApp === 'function'
   const revealWorkspaceFolder = useCallback((target) => {
     actions.revealFolder?.(target)
   }, [actions])
@@ -2394,6 +2452,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
           revealNonce: panel?.revealNonce ?? 0,
           refreshNonce: fileTreeRefreshNonce,
           onOpenFile: openWorkspaceFile,
+          onOpenInSideApp: canOpenSideApp ? openFileInSideApp : null,
           active: visible && activeTab === 'files',
           activeRoot: selectedRoot,
           folderScopeKey,
@@ -2403,6 +2462,14 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       : null,
     previewEntries.map((entry) => {
       const state = fileStates[entry.id] ?? { data: null, loading: true, error: '', updated: false }
+      const entrySessionId = entry.sessionId ?? sessionId
+      const entryCanSideApp = typeof actions?.openSideApp === 'function' && isBotOwnChat(rosterSnap, entrySessionId)
+      const previewPath = state.data?.path || entry.path
+      const previewRoot = state.data?.root || entry.root || ''
+      const matchedSideApp = entryCanSideApp && !entry.virtual && !state.outsideWorkspace ? fileAppForPath(previewPath) : undefined
+      const sideAppSpec = matchedSideApp
+        ? { id: matchedSideApp.id, title: matchedSideApp.title ?? matchedSideApp.id, icon: sideAppIconOf(matchedSideApp) }
+        : null
       return h('div', {
         key: entry.id,
         className: 'dsb-ws-pane',
@@ -2410,7 +2477,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         hidden: !visible || activeTab !== entry.id,
       },
       h(FilePreview, {
-        sessionId: entry.sessionId ?? sessionId,
+        sessionId: entrySessionId,
         botId: entry.botId ?? null,
         file: state.data,
         line: entry.line ?? null,
@@ -2427,6 +2494,8 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         onRetry: entry.virtual || state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
         onOpenFile: openWorkspaceFile,
         onRevealFolder: revealWorkspaceFolder,
+        sideApp: sideAppSpec,
+        onOpenInSideApp: sideAppSpec ? () => openFileInSideApp(sideAppSpec.id, previewPath, previewRoot, entrySessionId) : null,
         onOpenInDefaultApp: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'open'),
         onRevealInFolder: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'reveal'),
         openApps: !entry.virtual && entry.id === activePreviewId ? previewOpenApps : [],
@@ -2465,25 +2534,28 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
             closeActiveRef: closeActiveTerminalRef,
           }))))
       : null,
-    mountedPlugins.map(plugin => h('div', {
-      key: plugin.id,
-      className: 'dsb-ws-pane',
-      'data-plugin-tab': plugin.id,
-      hidden: !visible || activeTab !== plugin.id,
-    },
-    h(SlotErrorBoundary, {
-      slotName: `${RIGHT_PANE_TAB_SLOT}:${plugin.slotId}`,
-      resetKey: `${plugin.id}:${sessionId ?? ''}`,
-      pluginId: plugin.pluginId,
-      runtime: plugin.runtime,
-      onRetry: (typeof plugin.component?.reset === 'function' || typeof plugin.onRetry === 'function')
-        ? () => {
-          plugin.component?.reset?.()
-          plugin.onRetry?.()
-        }
-        : undefined,
-    },
-    h(plugin.component, { sessionId, team, actions })))))
+    mountedPlugins.map((plugin) => {
+      const isVisible = visible && activeTab === plugin.id
+      return h('div', {
+        key: plugin.id,
+        className: 'dsb-ws-pane',
+        'data-plugin-tab': plugin.id,
+        hidden: !isVisible,
+      },
+      h(SlotErrorBoundary, {
+        slotName: `${RIGHT_PANE_TAB_SLOT}:${plugin.slotId}`,
+        resetKey: `${plugin.id}:${sessionId ?? ''}`,
+        pluginId: plugin.pluginId,
+        runtime: plugin.runtime,
+        onRetry: (typeof plugin.component?.reset === 'function' || typeof plugin.onRetry === 'function')
+          ? () => {
+            plugin.component?.reset?.()
+            plugin.onRetry?.()
+          }
+          : undefined,
+      },
+      h(plugin.component, { sessionId, team, actions, visible: isVisible, active: isVisible })))
+    }))
 }
 
 export function RightPanel(props) {

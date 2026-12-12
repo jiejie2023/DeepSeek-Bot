@@ -62,7 +62,7 @@ const { outputFiles } = await build({
   plugins: [{
     name: 'engine-settings-stubs',
     setup(bundler) {
-      bundler.onResolve({ filter: /(src\/client\/(cells|api)|ui\/src\/primitives)\.js$|^\.\/primitives\.js$/ }, (args) => {
+      bundler.onResolve({ filter: /(src\/client\/(cells|api)|ui\/src\/primitives)\.js$|^\.\.?\/primitives\.js$/ }, (args) => {
         const name = args.path.split('/').pop()
         return { path: name, namespace: 'es-stub' }
       })
@@ -2065,7 +2065,11 @@ test('PluginsSettingsPage surfaces custom profile plugins, DSH Web UI-only label
   assert.match(textOf(uiRow), /Ocean Skin/)
   assert.match(textOf(uiRow), /Theme/)
   const openFolderBtn = findAll(tree, n => n.type === 'button' && /Open folder/.test(textOf(n)))[0]
+  const reloadBtn = findAll(tree, n => n.type === 'button' && /Reload/.test(textOf(n)))[0]
   assert.ok(openFolderBtn, 'Open folder button is rendered')
+  assert.ok(reloadBtn, 'Reload button is rendered')
+  assert.equal(reloadBtn.props.className, openFolderBtn.props.className, 'Open folder and Reload share the same section-action button carrier')
+  assert.equal(openFolderBtn.props.className, 'bt-soft bt-soft-sm bt-with-icon')
   openFolderBtn.props.onClick()
   await new Promise(resolve => setTimeout(resolve, 15))
   assert.ok(calls.some(([ep]) => ep === 'engine-plugins-open-ui-dir'))
@@ -2780,14 +2784,14 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   openDocTree = remoteDocHarness.render({ readOnly: false })
   assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides on non-loopback host')
 
-  // 2) DefaultPermissionPresetItem saves read-only directly, gates danger-full-access behind Confirm, and supports Reset.
+  // 2) DefaultPermissionPresetItem gates danger-full-access behind Confirm, omits Reset, and switches back directly.
   const permHarness = createHarness(mod.DefaultPermissionPresetItem, { readOnly: false })
   permHarness.render({ readOnly: false })
   await new Promise(resolve => setTimeout(resolve, 25))
   let permTree = permHarness.render({ readOnly: false })
   const pickPerm = (label) => {
-    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default preset')[0]
-    assert.ok(trigger, 'Default preset select trigger renders')
+    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+    assert.ok(trigger, 'Default permissions select trigger renders')
     if (trigger.props.ref) {
       trigger.props.ref.current = { getBoundingClientRect: () => ({ left: 400, right: 620, top: 180, bottom: 212, width: 220, height: 32 }), focus() {} }
     }
@@ -2796,6 +2800,7 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
     permTree = permHarness.render({ readOnly: false })
     const opt = findAll(permTree, n => n.props?.role === 'option' && textOf(n) === label)[0]
     assert.ok(opt, `permission option ${label} exists`)
+    if (label === 'Full access') assert.equal(opt.props['data-danger'], '', 'Full access option is marked danger')
     opt.props.onClick()
     permTree = permHarness.render({ readOnly: false })
   }
@@ -2808,12 +2813,16 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   await new Promise(resolve => setTimeout(resolve, 20))
   permTree = permHarness.render({ readOnly: false })
   assert.equal(permState.defaultPreset, 'danger-full-access')
+  const dangerTrigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+  assert.equal(dangerTrigger?.props?.['data-danger'], '', 'Default permissions trigger is marked danger when Full access is selected')
 
-  const resetBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset')[0]
-  assert.ok(resetBtn, 'Reset button renders when defaultPreset is overridden')
-  await resetBtn.props.onClick()
+  assert.equal(findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset').length, 0, 'Default permissions omits Reset button')
+  pickPerm('Workspace')
   await new Promise(resolve => setTimeout(resolve, 20))
+  permTree = permHarness.render({ readOnly: false })
   assert.equal(permState.defaultPreset, 'workspace-write')
+  const safeTrigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+  assert.equal(safeTrigger?.props?.['data-danger'], undefined, 'Default permissions trigger clears danger when Workspace is selected')
 
   // 3) WebSearchDetailForm renders empty schema-declared model & apiVersion fields, and CredentialRefRow toggles secret visibility.
   const webHarness = createHarness(mod.WebSearchSettingsPage, { readOnly: false })
@@ -2836,4 +2845,94 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   webTree = webHarness.render({ readOnly: false })
   const credRowAfter = findAll(webTree, n => n.props?.['data-credential-ref'] === 'CUSTOM_WEB_KEY')[0]
   assert.equal(findAll(credRowAfter, n => n.type === 'input')[0].props.type, 'text', 'Show/Hide toggle reveals secret input')
+})
+
+test('PluginsSettingsPage onlyWindowPlugins mode skips RPCs, hides when empty, renders approval/killed states immediately, and EngineDiagnosticsSection expands items independently', async () => {
+  const calls = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'engine-plugins-list') {
+      // Never resolves during the immediate-render check below.
+      return await new Promise(() => {})
+    }
+    if (endpoint === 'engine-settings-list') {
+      return {
+        writable: true,
+        namespaces: [
+          { ns: 'shell', value: { timeoutMs: 1000 }, schema: { type: 'object', dict: { timeoutMs: { type: 'number', value: 1000 } } } },
+          { ns: 'agent-loop', value: { maxSteps: 20 }, schema: { type: 'object', dict: { maxSteps: { type: 'number', value: 20 } } } },
+        ],
+      }
+    }
+    return {}
+  })
+  const runtime = mod.createPluginRuntime({ slots: mod.createSlotRegistry() })
+
+  // 1) onlyWindowPlugins returns null when runtime has no external/errored window plugins and makes zero RPC calls.
+  const emptyHarness = createHarness(mod.PluginsSettingsPage, { readOnly: false, runtime, onlyWindowPlugins: true })
+  const emptyTree = emptyHarness.render()
+  assert.equal(emptyTree, null, 'onlyWindowPlugins returns null when no window plugins exist')
+  assert.equal(calls.length, 0, 'onlyWindowPlugins must not call engine-plugins-list or engine-settings-list')
+
+  // 2) With consentRequired + killed drop-in plugins, onlyWindowPlugins renders Approve/Stopped/Reload immediately with zero RPC calls.
+  runtime.use({
+    id: 'local:demo-badge',
+    name: 'Demo Badge',
+    source: 'local',
+    kind: 'esm',
+    external: true,
+    gateStatus: 'consent-required',
+    consentRequired: true,
+    initialError: 'Approval required before this local UI plugin can run.',
+  })
+  runtime.use({
+    id: 'local:killed-badge',
+    name: 'Killed Badge',
+    source: 'local',
+    kind: 'esm',
+    external: true,
+    gateStatus: 'killed',
+    killed: true,
+    initialError: 'Blocked by plugin kill list: Revoked in 1.x',
+  })
+
+  const inlineHarness = createHarness(mod.PluginsSettingsPage, { readOnly: false, runtime, onlyWindowPlugins: true })
+  const inlineTree = inlineHarness.render()
+  assert.equal(calls.length, 0, 'onlyWindowPlugins renders populated Window plugins without calling engine RPCs')
+  const demoRow = findAll(inlineTree, n => n.props?.['data-ui-plugin'] === 'local:demo-badge')[0]
+  const killedRow = findAll(inlineTree, n => n.props?.['data-ui-plugin'] === 'local:killed-badge')[0]
+  assert.ok(demoRow, 'consentRequired plugin renders inline')
+  assert.match(textOf(demoRow), /Approval needed/)
+  assert.equal(findAll(demoRow, n => n.type === 'button' && textOf(n) === 'Approve').length, 1, 'Approve button shown for consentRequired plugin')
+  assert.ok(killedRow, 'killed plugin renders inline')
+  assert.match(textOf(killedRow), /Stopped/)
+  assert.equal(findAll(killedRow, n => n.type === 'button' && textOf(n) === 'Approve').length, 0, 'killed plugin must never show Approve button')
+  assert.equal(findAll(inlineTree, n => n.type === 'button' && /Reload/.test(textOf(n))).length, 1, 'Reload button shown inline')
+
+  // 3) Full PluginsSettingsPage renders Window plugins immediately even while engine-plugins-list is still pending.
+  const fullHarness = createHarness(mod.PluginsSettingsPage, { readOnly: false, runtime })
+  const fullTree = fullHarness.render()
+  assert.equal(findAll(fullTree, n => n.props?.['data-ui-plugin'] === 'local:demo-badge').length, 1, 'Window plugins render immediately before engine-plugins-list resolves')
+
+  // 4) EngineDiagnosticsSection keeps summary hint rendered across toggle and expands items independently.
+  const diagHarness = createHarness(mod.EngineDiagnosticsSection, { readOnly: false })
+  let diagTree = diagHarness.render({ readOnly: false })
+  const toggleBtn = findAll(diagTree, n => n.type === 'button' && n.props?.['data-engine-diagnostics-toggle'] !== undefined)[0]
+  assert.equal(findAll(toggleBtn, n => n.props?.className === 'bt-set-hint').length, 1, 'collapsed toggle renders summary hint')
+  toggleBtn.props.onClick()
+  diagHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  diagTree = diagHarness.render({ readOnly: false })
+  const openToggleBtn = findAll(diagTree, n => n.type === 'button' && n.props?.['data-engine-diagnostics-toggle'] !== undefined)[0]
+  assert.equal(findAll(openToggleBtn, n => n.props?.className === 'bt-set-hint').length, 1, 'expanded toggle keeps summary hint for stable header height')
+
+  const shellBtn = findAll(diagTree, n => n.type === 'button' && n.props?.['data-builtin-config'] === 'shell')[0]
+  const loopBtn = findAll(diagTree, n => n.type === 'button' && n.props?.['data-builtin-config'] === 'agent-loop')[0]
+  assert.ok(shellBtn && loopBtn)
+  shellBtn.props.onClick()
+  diagTree = diagHarness.render({ readOnly: false })
+  findAll(diagTree, n => n.type === 'button' && n.props?.['data-builtin-config'] === 'agent-loop')[0].props.onClick()
+  diagTree = diagHarness.render({ readOnly: false })
+  assert.equal(findAll(diagTree, n => n.type === 'button' && n.props?.['data-builtin-config'] === 'shell')[0].props['aria-expanded'], true)
+  assert.equal(findAll(diagTree, n => n.type === 'button' && n.props?.['data-builtin-config'] === 'agent-loop')[0].props['aria-expanded'], true)
 })

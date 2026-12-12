@@ -10,6 +10,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, CopyIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon } from '../../../ds-bot/src/client/icons.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { Switch } from '../../../ds-bot/src/client/ui/controls.js'
 import { PopoverMenu, useAnchoredMenu } from '../../../ds-bot/src/client/ui/popover.js'
 import { renderTokenList, useHighlightedLines } from './code-highlight.js'
@@ -22,7 +23,7 @@ const CODE_VIRTUAL_THRESHOLD = 200
 const CODE_OVERSCAN = 24
 const DEFAULT_VIEWPORT_HEIGHT = 600
 const DEFAULT_VIEWPORT_WIDTH = 420
-const WRAP_STORAGE_KEY = 'dsb.preview.wrap'
+const WRAP_STORAGE_KEY = STORAGE.previewWrap
 const IMAGE_ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400]
 const PDF_ZOOM_STEPS = [50, 75, 100, 125, 150, 200, 300]
 
@@ -1549,6 +1550,8 @@ export function FilePreview({
   loadingMore = false,
   onOpenFile = null,
   onRevealFolder = null,
+  sideApp = null,
+  onOpenInSideApp = null,
   onOpenInDefaultApp = null,
   onRevealInFolder = null,
   openApps = [],
@@ -1701,6 +1704,12 @@ export function FilePreview({
           'aria-pressed': mode === 'source',
           onClick: () => setMode('source'),
         }, t('Source'))) : null,
+      sideApp && typeof onOpenInSideApp === 'function' ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm dsb-pv-sideapp-btn',
+        title: t('Open in {app}', { app: sideApp.title }),
+        onClick: onOpenInSideApp,
+      }, sideApp.icon ? h(sideApp.icon) : null, sideApp.title) : null,
       file.kind === 'html' && mode === 'preview' ? h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm dsb-pv-interactive-btn',
